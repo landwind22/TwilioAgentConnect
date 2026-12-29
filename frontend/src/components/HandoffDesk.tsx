@@ -7,10 +7,13 @@ import { returnFocusTo } from "@/lib/focus";
 import { useClipboardFeedback } from "@/lib/useClipboardFeedback";
 import type { HandoffRecord } from "@/lib/types";
 
+export type HandoffAction = "claim" | "dial" | "resolve";
+
 interface HandoffDeskProps {
   handoffs: HandoffRecord[];
-  busyId: string | null;
-  dialing: boolean;
+  pendingActions: Readonly<Record<string, HandoffAction>>;
+  supervisorName: string;
+  onSupervisorNameChange: (name: string) => void;
   onClaim: (handoffId: string, supervisorName: string) => void;
   onDial: (handoffId: string) => void;
   onResolve: (handoffId: string) => void;
@@ -34,17 +37,18 @@ function statusTone(status: HandoffRecord["status"]): BadgeTone {
 
 export const HandoffDesk = memo(function HandoffDesk({
   handoffs,
-  busyId,
-  dialing,
+  pendingActions,
+  supervisorName,
+  onSupervisorNameChange,
   onClaim,
   onDial,
   onResolve,
 }: HandoffDeskProps) {
   const [selectedId, setSelectedId] = useState<string | null>(handoffs[0]?.handoff_id ?? null);
-  const [supervisorName, setSupervisorName] = useState("Jordan Hayes");
   const active = handoffs.find((h) => h.handoff_id === selectedId) ?? handoffs[0] ?? null;
   if (active && active.handoff_id !== selectedId) setSelectedId(active.handoff_id);
-  const busy = active !== null && busyId === active.handoff_id;
+  const pendingAction = active ? pendingActions[active.handoff_id] : undefined;
+  const busy = pendingAction !== undefined;
   const activeRoom =
     active?.status === "CLAIMED"
       ? active.conference_room ?? `aegis-handoff-${active.handoff_id}`
@@ -215,7 +219,7 @@ export const HandoffDesk = memo(function HandoffDesk({
                         className="ops-transition ops-touch-target ops-btn-secondary ops-no-print inline-flex min-h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                       >
                         <PhoneForwarded className="h-4 w-4" strokeWidth={1.6} aria-hidden="true" />
-                        {busy && dialing ? "Calling specialist…" : "Call specialist again"}
+                        {pendingAction === "dial" ? "Calling specialist…" : "Call specialist again"}
                       </button>
                     )}
                     {copyError && (
@@ -238,7 +242,7 @@ export const HandoffDesk = memo(function HandoffDesk({
                       id="supervisor-name-input"
                       type="text"
                       value={supervisorName}
-                      onChange={(e) => setSupervisorName(e.target.value)}
+                      onChange={(e) => onSupervisorNameChange(e.target.value)}
                       className="ops-input ops-touch-target min-h-9 rounded-[6px] px-2.5 py-1.5"
                     />
                     <button

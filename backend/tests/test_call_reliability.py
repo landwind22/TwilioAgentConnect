@@ -30,6 +30,7 @@ from voice_agent.llm.provider import (
     OpenAIStreamingProvider,
 )
 from voice_agent.main import create_app
+from voice_agent.runtime import drain, orchestrator
 from voice_agent.services.twilio_trust import CallerTrustService
 from voice_agent.speech import DID_NOT_CATCH
 from voice_agent.stores.durable import SQLiteDurableStore
@@ -90,6 +91,17 @@ def _briefing(end: dict[str, Any] | None) -> dict[str, Any]:
     assert end is not None, "the caller was never transferred"
     packet: dict[str, Any] = json.loads(end["handoffData"])
     return packet
+
+
+def _frames_until_end(ws: WebSocketTestSession) -> list[dict[str, Any]]:
+    deadline = time.monotonic() + 8
+    frames: list[dict[str, Any]] = []
+    while time.monotonic() < deadline:
+        received, end = receive_turn_frames(ws)
+        frames += received
+        if end is not None:
+            return frames
+    raise AssertionError("the caller was never transferred")
 
 
 def _wait_until(check: Any, timeout: float = 3.0) -> None:
@@ -399,19 +411,24 @@ def test_dead_socket_closing_late_does_not_undo_what_the_caller_did_since() -> N
     assert _briefing(end)["executed_actions"] == ["freeze_card succeeded"]
 
 
-def test_socket_that_dies_during_setup_cannot_take_the_call_back() -> None:
+@pytest.mark.parametrize(
+    ("service", "slow_step"), [("trust", "assess_caller"), ("durable", "append_wire_frames")]
+)
+def test_socket_that_dies_during_setup_cannot_take_the_call_back(
+    service: str, slow_step: str
+) -> None:
     app = _app()
     with TestClient(app) as client, ExitStack() as sockets:
-        assess_caller = app.state.trust.assess_caller
+        run_step = getattr(getattr(app.state, service), slow_step)
         lookup_started, reconnected = asyncio.Event(), asyncio.Event()
 
-        async def _slow_first_lookup(*args: Any) -> Any:
+        async def _slow_first_time(*args: Any) -> Any:
             if not lookup_started.is_set():
                 lookup_started.set()
                 await reconnected.wait()
-            return await assess_caller(*args)
+            return await run_step(*args)
 
-        app.state.trust.assess_caller = _slow_first_lookup
+        setattr(getattr(app.state, service), slow_step, _slow_first_time)
         dead = client.websocket_connect(RELAY)
         dead.__enter__().send_json(
             {
@@ -472,9 +489,7 @@ def test_operator_can_transfer_a_call_that_is_still_being_set_up() -> None:
             assert client.portal is not None
             client.portal.call(transfer_requested.set)
             assert transfer.result(timeout=5).status_code == 200
-            frames = [ws.receive_json()]
-            while frames[-1]["type"] != "end":
-                frames.append(ws.receive_json())
+            frames = _frames_until_end(ws)
     assert _briefing(frames[-1])["reason_code"] == "supervisor_takeover"
 
 
@@ -532,6 +547,121 @@ def test_hung_session_store_does_not_hold_up_a_transfer() -> None:
         _, end = receive_turn_frames(ws)
         app.state.hot_state.get_session = get_session
     assert _briefing(end)["call_sid"] == "CA_HUNG_STORE"
+
+
+def test_hung_handoff_lookup_does_not_hold_up_a_transfer() -> None:
+    app = _app()
+    with TestClient(app) as client, client.websocket_connect(RELAY) as ws:
+        _start(ws, "CA_HUNG_LOOKUP")
+        _verify(ws)
+
+        async def _hang(_: str) -> None:
+            await asyncio.sleep(30)
+
+        app.state.durable.get_open_handoff = _hang
+        started = time.monotonic()
+        assert client.post("/api/calls/CA_HUNG_LOOKUP/force-handoff").status_code == 200
+        assert time.monotonic() - started < 3
+        _, end = receive_turn_frames(ws)
+    assert _briefing(end)["call_sid"] == "CA_HUNG_LOOKUP"
+
+
+def test_drain_waits_longer_than_the_slowest_transfer() -> None:
+    write_in_progress = isolated_mock_settings().tool_timeout_ms / 1000 + 1
+    slowest_transfer = (
+        orchestrator.TRANSFER_LOOKUP_BUDGET_SECONDS * 2
+        + orchestrator.HANDOFF_QUEUE_BUDGET_SECONDS
+        + write_in_progress
+    )
+    assert drain.HANDOFF_BUDGET_SECONDS > slowest_transfer + 1
+
+
+@pytest.mark.parametrize(
+    "caller_does",
+    [
+        {"type": "interrupt", "utteranceUntilInterrupt": "I"},
+        {"type": "prompt", "voicePrompt": "please explain", "last": True},
+    ],
+)
+def test_promised_transfer_survives_a_second_tool_and_an_interruption(
+    caller_does: dict[str, Any],
+) -> None:
+    app = _app()
+    with TestClient(app) as client:
+        second_tool_started = asyncio.Event()
+
+        async def _two_tools(**kwargs: Any) -> AsyncIterator[LLMChunk]:
+            if "explain" in kwargs["user_text"]:
+                yield LLMChunk(type="token", text="Of course.")
+                return
+            yield LLMChunk(type="tool_call", tool_name="freeze_card", tool_args={})
+            second_tool_started.set()
+            yield LLMChunk(
+                type="tool_call",
+                tool_name="get_recent_transactions",
+                tool_args={"simulate_delay_ms": 1000},
+            )
+
+        async def _fail(_: str) -> None:
+            raise OSError("card service unavailable")
+
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_TWO_TOOLS")
+            _verify(ws)
+            app.state.durable.freeze_card = _fail
+            app.state.llm.stream_turn = _two_tools
+            ws.send_json({"type": "prompt", "voicePrompt": "do both", "last": True})
+            _wait_until(second_tool_started.is_set)
+            ws.send_json(caller_does)
+            frames = _frames_until_end(ws)
+    assert _briefing(frames[-1])["reason_code"] == "runtime_error"
+
+
+def test_nothing_is_spoken_after_a_late_transfer() -> None:
+    app = _app(tool_timeout_ms=100)
+    with TestClient(app) as client:
+        durable, llm = app.state.durable, app.state.llm
+        upsert_call, stream_turn = durable.upsert_call, llm.stream_turn
+        freeze_started, explaining = asyncio.Event(), asyncio.Event()
+        words_streamed = 0
+
+        async def _freeze_that_is_slow_to_cancel(_: str) -> None:
+            freeze_started.set()
+            try:
+                await asyncio.sleep(30)
+            finally:
+                await explaining.wait()
+
+        async def _slow_end(call: dict[str, Any]) -> None:
+            if call["ended_at"]:
+                await asyncio.sleep(0.3)
+            await upsert_call(call)
+
+        async def _stream(**kwargs: Any) -> AsyncIterator[LLMChunk]:
+            nonlocal words_streamed
+            if "explain" not in kwargs["user_text"]:
+                async for chunk in stream_turn(**kwargs):
+                    yield chunk
+                return
+            for _ in range(300):
+                words_streamed += 1
+                yield LLMChunk(type="token", text="still ")
+                explaining.set()
+                await asyncio.sleep(0.01)
+
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_AFTER_END")
+            _verify(ws)
+            durable.freeze_card = _freeze_that_is_slow_to_cancel
+            durable.upsert_call, llm.stream_turn = _slow_end, _stream
+            ws.send_json({"type": "prompt", "voicePrompt": "freeze my card", "last": True})
+            _wait_until(freeze_started.is_set)
+            ws.send_json({"type": "prompt", "voicePrompt": "please explain", "last": True})
+            frames = _frames_until_end(ws)
+            words_before_end = words_streamed
+            time.sleep(0.2)
+            assert words_streamed == words_before_end
+    assert "still" in _spoken(frames)
 
 
 def test_freeze_that_fails_after_the_caller_speaks_over_it_still_transfers() -> None:
@@ -776,15 +906,21 @@ def test_drain_lifts_itself_only_where_no_real_calls_arrive() -> None:
 
 @pytest.mark.parametrize(
     ("twilio_status", "dial_status"),
-    [(201, "specialist_dialing"), (400, "specialist_dial_failed")],
+    [
+        (201, "specialist_dialing"),
+        (400, "specialist_dial_failed"),
+        (None, "specialist_dial_failed"),
+    ],
 )
 def test_claiming_a_handoff_rings_the_specialist_into_the_callers_room(
-    monkeypatch: pytest.MonkeyPatch, twilio_status: int, dial_status: str
+    monkeypatch: pytest.MonkeyPatch, twilio_status: int | None, dial_status: str
 ) -> None:
     calls: list[dict[str, str]] = []
 
     async def _twilio(self: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
         calls.append(kwargs["data"])
+        if twilio_status is None:
+            raise RuntimeError("client failed before sending")
         return httpx.Response(twilio_status, request=httpx.Request("POST", url))
 
     monkeypatch.setattr(httpx.AsyncClient, "post", _twilio)
@@ -991,6 +1127,7 @@ def test_reply_saved_after_the_interruption_still_shows_what_the_caller_heard() 
         ("unlock my card", None, None),
         ("Je veux contester 12,50 USD", "open_fraud_dispute", 12.5),
         ("disputa de 1.250,00 dólares", "open_fraud_dispute", 1250.0),
+        ("Je veux contester 4 200,00 dollars", "open_fraud_dispute", 4200.0),
         ("dispute the $4,200 charge", "open_fraud_dispute", 4200.0),
     ],
 )
@@ -1083,6 +1220,10 @@ async def test_claimed_session_refuses_saves_from_the_connection_it_replaced() -
 
 def test_unclaimed_handoff_cannot_ring_the_specialist() -> None:
     with TestClient(_app()) as client:
+        client.post("/webhooks/handoff", data={"CallSid": "CA_IDLE", "SessionStatus": "failed"})
+        client.post("/webhooks/specialist-status/CA_IDLE", data={"CallStatus": "busy"})
+        (idle,) = client.get("/api/handoffs").json()["handoffs"]
+        assert idle["dial_status"] is None
         client.post("/webhooks/handoff", data={"CallSid": "CA_WAIT", "SessionStatus": "failed"})
         assert client.post("/api/handoffs/CA_WAIT/dial").status_code == 409
         assert client.post("/api/handoffs/CA_NONE/dial").status_code == 404

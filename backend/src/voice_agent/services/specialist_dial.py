@@ -40,7 +40,7 @@ class SpecialistDialer:
                     auth=(cfg.twilio_account_sid, cfg.twilio_auth_token),
                 )
                 response.raise_for_status()
-        except httpx.HTTPError as exc:
+        except Exception as exc:
             logger.warning(
                 "specialist_dial_failed", handoff_id=handoff_id, error_type=type(exc).__name__
             )

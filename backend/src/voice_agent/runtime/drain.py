@@ -11,6 +11,8 @@ from redis.exceptions import RedisError
 
 logger = structlog.get_logger(__name__)
 HandoffHandler = Callable[[str], Awaitable[bool]]
+# Longer than a transfer takes while both the database and the session store hang.
+HANDOFF_BUDGET_SECONDS = 8.0
 HANDOFF_CMD_CHANNEL = "aegis:cmd:handoff"
 
 
@@ -204,7 +206,7 @@ class DrainController:
         return False
 
     async def wait_or_handoff(
-        self, timeout_seconds: float, handoff_timeout_seconds: float = 5.0
+        self, timeout_seconds: float, handoff_timeout_seconds: float = HANDOFF_BUDGET_SECONDS
     ) -> int:
         """Wait for active calls to finish naturally; warm-handoff any survivors within a bounded phase."""
         self.start_drain()

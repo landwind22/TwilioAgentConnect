@@ -131,7 +131,6 @@ class _Turn:
     filler_emitted: bool = False
     spoken: list[str] = field(default_factory=list)
     tool_events: list[dict[str, Any]] = field(default_factory=list)
-    handoff_reason: str | None = None
 
     def elapsed_ms(self) -> float:
         return round((time.perf_counter() - self.started) * 1000, 2)
@@ -226,6 +225,7 @@ class TurnOrchestrator:
         self._active_task: asyncio.Task[None] | None = None
         self._writes: dict[asyncio.Task[Any], int] = {}
         self._heard_before_interrupt: dict[int, str] = {}
+        self._promised_transfer: str | None = None
         self._unsaved_frames: list[WireFrame] = []
         self._send_lock = asyncio.Lock()
         self._persist_lock = asyncio.Lock()
@@ -377,9 +377,8 @@ class TurnOrchestrator:
 
         setup_wire = event.model_dump(by_alias=True)
         setup_wire["from"] = self.caller_masked
-        await self._record_frame("inbound", "setup", setup_wire)
-
         existing_session = await self._claim_session()
+        await self._record_frame("inbound", "setup", setup_wire)
         waiting = await self._handoff.open_packet(self.call_sid)
         if waiting is not None:
             await self._resume_handoff(waiting)
@@ -608,6 +607,8 @@ class TurnOrchestrator:
                 "duration_ms": event.duration_until_interrupt_ms,
             },
         )
+        if self._promised_transfer:
+            await self.trigger_warm_handoff(self._promised_transfer)
 
     async def handle_dtmf(self, event: DtmfEvent) -> None:
         if self._is_terminal_or_handoff():
@@ -617,6 +618,9 @@ class TurnOrchestrator:
         if self.guardrails.state.identity_verified:
             return
         await self.cancel_active_turn()
+        if self._promised_transfer:
+            await self.trigger_warm_handoff(self._promised_transfer)
+            return
         if event.digit == "*":
             self._dtmf_buffer.clear()
             await self._persist_call_state()
@@ -691,6 +695,9 @@ class TurnOrchestrator:
         if self._is_terminal_or_handoff() or not event.last:
             return
         await self.cancel_active_turn()
+        if self._promised_transfer:
+            await self.trigger_warm_handoff(self._promised_transfer)
+            return
         self.active_turn_id += 1
         turn_id = self.active_turn_id
         self._active_task = asyncio.create_task(self._run_prompt_turn(turn_id, event))
@@ -788,8 +795,8 @@ class TurnOrchestrator:
                 await self._durable.truncate_assistant_turn(self.call_sid, turn.turn_id, heard)
             await self._persist_call_state()
         except Exception:
-            if turn.handoff_reason:
-                await self.trigger_warm_handoff(turn.handoff_reason, urgency="HIGH")
+            if self._promised_transfer:
+                await self.trigger_warm_handoff(self._promised_transfer, urgency="HIGH")
             raise
         await self._ops.publish(
             "turn_completed",
@@ -802,8 +809,8 @@ class TurnOrchestrator:
                 "tool_events": turn.tool_events,
             },
         )
-        if turn.handoff_reason:
-            await self.trigger_warm_handoff(turn.handoff_reason, urgency="HIGH")
+        if self._promised_transfer:
+            await self.trigger_warm_handoff(self._promised_transfer, urgency="HIGH")
         else:
             await self._emit_token(turn.turn_id, "", last=True)
 
@@ -839,6 +846,7 @@ class TurnOrchestrator:
         )
 
     async def _transfer_on_request(self, turn: _Turn, guardrail_ms: float) -> None:
+        self._promised_transfer = "caller_requested_human"
         reply = self._say(speech.HUMAN_REQUESTED)
         self._history.append({"role": "assistant", "content": reply})
         await self._durable.append_turn(
@@ -851,7 +859,7 @@ class TurnOrchestrator:
         self._persisted_assistant_turns.add(turn.turn_id)
         await self._persist_call_state()
         await self._emit_token(turn.turn_id, reply, last=False)
-        await self.trigger_warm_handoff("caller_requested_human", urgency="HIGH")
+        await self.trigger_warm_handoff(self._promised_transfer, urgency="HIGH")
 
     def _system_prompt(self) -> str:
         actions = "; ".join(self._executed_actions) or "none"
@@ -900,9 +908,6 @@ class TurnOrchestrator:
                         return False
                     spec = self._tools[chunk.tool_name]
                     outcome = await self._execute_tool(turn, spec, chunk.tool_args)
-                    turn.handoff_reason = (
-                        _handoff_reason_for(outcome, self.guardrails.state) or turn.handoff_reason
-                    )
                     spoken = PIIRedactor.redact(outcome.spoken_response).text
                     if spoken and not await self._speak(turn, spoken):
                         return False
@@ -910,7 +915,7 @@ class TurnOrchestrator:
             return False
         if not await self._speak_redacted(turn, turn.redactor.flush()):
             return False
-        if not turn.reply and turn.handoff_reason is None:
+        if not turn.reply and self._promised_transfer is None:
             return await self._speak(turn, self._say(speech.DID_NOT_CATCH))
         return True
 
@@ -962,6 +967,8 @@ class TurnOrchestrator:
             tool_span.set_attribute("aegis.policy.code", outcome.policy_code)
             tool_span.set_attribute("aegis.tool.timed_out", outcome.timed_out)
 
+        reason = _handoff_reason_for(outcome, self.guardrails.state)
+        self._promised_transfer = reason or self._promised_transfer
         turn.tool_ms = round(turn.tool_ms + outcome.duration_ms, 2)
         action = _describe_action(outcome, mutates=spec.mutates)
         if action is not None:
@@ -984,7 +991,6 @@ class TurnOrchestrator:
             f"Tool {outcome.tool_name}: {outcome.policy_code} ({outcome.duration_ms} ms).",
             metadata=tool_event,
         )
-        reason = _handoff_reason_for(outcome, self.guardrails.state)
         if reason and spec.mutates and not self._is_current(turn.turn_id):
             await self.trigger_warm_handoff(reason, urgency="HIGH")
         return outcome

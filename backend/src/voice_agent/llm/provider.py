@@ -8,12 +8,12 @@ from typing import Any, Literal, Protocol
 from voice_agent import speech
 from voice_agent.config import Settings
 
-_DOTTED_THOUSANDS = r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?"
-_AMOUNT = rf"({_DOTTED_THOUSANDS}|[\d,]+(?:\.\d{{1,2}})?)"
+_GROUPED_THOUSANDS = r"\d{1,3}(?:[. \u00a0\u202f]\d{3})+(?:,\d{1,2})?"
+_AMOUNT = rf"({_GROUPED_THOUSANDS}|[\d,]+(?:\.\d{{1,2}})?)"
 _DOLLAR_AMOUNT_RE = re.compile(rf"\$\s*{_AMOUNT}")
 _NAMED_AMOUNT_RE = re.compile(rf"\b{_AMOUNT}\s*(?:d[oó]lar(?:es)?|dollars?|usd)\b", re.IGNORECASE)
 _PLAIN_AMOUNT_RE = re.compile(rf"\b{_AMOUNT}\b")
-_DECIMAL_COMMA_RE = re.compile(rf"{_DOTTED_THOUSANDS}|[\d,]*,\d{{1,2}}")
+_DECIMAL_COMMA_RE = re.compile(rf"{_GROUPED_THOUSANDS}|[\d,]*,\d{{1,2}}")
 MAX_CUSTOM_DELAY_MS = 5000
 MAX_TOKEN_DELAY_MS = 250
 MAX_REPLY_TOKENS = 300
@@ -78,7 +78,7 @@ def _parse_bounded_int(value: Any, *, default: int, maximum: int) -> int:
 
 def _parse_amount(raw: str) -> float:
     if _DECIMAL_COMMA_RE.fullmatch(raw):
-        raw = ".".join(raw.replace(".", "").rsplit(",", 1))
+        raw = ".".join(re.sub(r"[.\s]", "", raw).rsplit(",", 1))
     return float(raw.replace(",", "") or 0)
 
 

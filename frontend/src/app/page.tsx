@@ -7,7 +7,7 @@ import { CallSimulator } from "@/components/CallSimulator";
 import { ContextInspector } from "@/components/ContextInspector";
 import { EvalLab } from "@/components/EvalLab";
 import { GuardrailStepper } from "@/components/GuardrailStepper";
-import { DIAL_STATUS_TEXT, HandoffDesk } from "@/components/HandoffDesk";
+import { DIAL_STATUS_TEXT, HandoffDesk, type HandoffAction } from "@/components/HandoffDesk";
 import { LatencyWaterfall } from "@/components/LatencyWaterfall";
 import { OpsSlaBar } from "@/components/OpsSlaBar";
 import { TopBar, type ActiveTab } from "@/components/TopBar";
@@ -27,7 +27,8 @@ import type {
   SystemStatus,
 } from "@/lib/types";
 
-type HandoffAction = "claim" | "dial" | "resolve";
+const DEFAULT_SUPERVISOR = "Jordan Hayes";
+const DIAL_RECHECK_MS = 31_000;
 
 const TAB_ORDER: ActiveTab[] = ["ops", "handoffs", "simulator", "evals"];
 const LIGHT_CANVAS = tokens.primitive.color["slate-50"].$value.hex;
@@ -72,7 +73,8 @@ export default function CommandCenterPage() {
   const [confirmDrainOpen, setConfirmDrainOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [isOffline, setIsOffline] = useState(false);
-  const [busyHandoff, setBusyHandoff] = useState<{ id: string; action: HandoffAction } | null>(null);
+  const [pendingActions, setPendingActions] = useState<Record<string, HandoffAction>>({});
+  const [supervisorName, setSupervisorName] = useState(DEFAULT_SUPERVISOR);
   const [simulatedCallSid, setSimulatedCallSid] = useState<string | null>(null);
   const [evalRunning, setEvalRunning] = useState(false);
   const [drainBusy, setDrainBusy] = useState(false);
@@ -86,6 +88,7 @@ export default function CommandCenterPage() {
   const detailRequestSeqRef = useRef(0);
   const refreshSeqRef = useRef(0);
   const outdatedRefreshRef = useRef(0);
+  const verifiedSimulatedSidRef = useRef<string | null>(null);
   const authEpochRef = useRef(0);
   const selectedCallRef = useRef<string | null>(null);
   selectedCallRef.current = selectedCallSid;
@@ -217,12 +220,12 @@ export default function CommandCenterPage() {
   );
 
   const handleActionError = useCallback(
-    (err: unknown, fallback: string) => {
+    (err: unknown, fallback: string, subject = "") => {
       if (err instanceof ApiError && err.status === 401) {
         handleAuthRequired();
         return;
       }
-      setActionError(err instanceof Error ? err.message : fallback);
+      setActionError(subject + (err instanceof Error ? err.message : fallback));
     },
     [handleAuthRequired],
   );
@@ -290,6 +293,7 @@ export default function CommandCenterPage() {
         return false;
       }
       if (isStale()) return false;
+      outdatedRefreshRef.current = seq;
       setError(
         err instanceof Error
           ? `Backend unreachable (${err.message}). Start uvicorn on port 8000.`
@@ -359,6 +363,18 @@ export default function CommandCenterPage() {
     if (authState !== "authenticated") return;
     void refreshCallDetail(selectedCallSid);
   }, [authState, selectedCallSid, refreshCallDetail]);
+
+  const dialingHandoffs = handoffs
+    .filter((h) => h.status === "CLAIMED" && h.dial_status === "specialist_dialing")
+    .map((h) => h.handoff_id)
+    .join();
+
+  // The server reports a dial that a restart cut off as failed after 30 seconds, without an event.
+  useEffect(() => {
+    if (!dialingHandoffs) return;
+    const id = setTimeout(() => void refreshAll(), DIAL_RECHECK_MS);
+    return () => clearTimeout(id);
+  }, [dialingHandoffs, refreshAll]);
 
   const handleOpsEvent = useCallback(
     (event: OpsEvent) => {
@@ -442,7 +458,7 @@ export default function CommandCenterPage() {
       outcome = "",
     ) => {
       setActionError(null);
-      setBusyHandoff({ id, action });
+      setPendingActions((prev) => ({ ...prev, [id]: action }));
       try {
         const updated = await request();
         outdatedRefreshRef.current = refreshSeqRef.current;
@@ -455,9 +471,13 @@ export default function CommandCenterPage() {
         }
       } catch (err) {
         setAnnouncement("");
-        handleActionError(err, `Failed to ${action} handoff.`);
+        handleActionError(err, `Failed to ${action} handoff.`, `Handoff ${id}: `);
       } finally {
-        setBusyHandoff((current) => (current?.id === id ? null : current));
+        setPendingActions((prev) => {
+          const others = { ...prev };
+          delete others[id];
+          return others;
+        });
       }
       void refreshAll();
     },
@@ -518,6 +538,7 @@ export default function CommandCenterPage() {
       setDrainBusy(true);
       try {
         const res = await api.setDrain(nextDrain);
+        outdatedRefreshRef.current = refreshSeqRef.current;
         setStatus((prev) => (prev ? { ...prev, draining: res.draining } : prev));
         setAnnouncement(
           res.draining
@@ -534,8 +555,9 @@ export default function CommandCenterPage() {
         setDrainBusy(false);
         setConfirmDrainOpen(false);
       }
+      void refreshAll();
     },
-    [handleActionError],
+    [handleActionError, refreshAll],
   );
 
   const requestToggleDrain = useCallback(() => {
@@ -611,6 +633,7 @@ export default function CommandCenterPage() {
     setLoadingDetail(false);
     setDetailError(null);
     setHandoffs([]);
+    setSupervisorName(DEFAULT_SUPERVISOR);
     setScenarios([]);
     setEvalRuns([]);
     setAuthToken("");
@@ -629,9 +652,15 @@ export default function CommandCenterPage() {
     ? calls.find((c) => c.call_sid === pendingHandoffSid) ??
       (selectedDetail?.call_sid === pendingHandoffSid ? selectedDetail : null)
     : null;
-  const simulatedCallerVerified = [selectedDetail, ...calls].some(
-    (call) => call?.call_sid === simulatedCallSid && call.guardrail.identity_verified,
-  );
+  if (
+    [selectedDetail, ...calls].some(
+      (call) => call?.call_sid === simulatedCallSid && call.guardrail.identity_verified,
+    )
+  ) {
+    verifiedSimulatedSidRef.current = simulatedCallSid;
+  }
+  const simulatedCallerVerified =
+    simulatedCallSid !== null && verifiedSimulatedSidRef.current === simulatedCallSid;
   const loadError = error ?? catalogError;
   const isSwitchingCall = Boolean(
     selectedDetail && selectedCallSid && selectedDetail.call_sid !== selectedCallSid,
@@ -896,8 +925,9 @@ export default function CommandCenterPage() {
           {activeTab === "handoffs" && (
             <HandoffDesk
               handoffs={handoffs}
-              busyId={busyHandoff?.id ?? null}
-              dialing={busyHandoff?.action === "dial"}
+              pendingActions={pendingActions}
+              supervisorName={supervisorName}
+              onSupervisorNameChange={setSupervisorName}
               onClaim={handleClaimHandoff}
               onDial={handleDialSpecialist}
               onResolve={handleResolveHandoff}

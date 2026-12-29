@@ -174,8 +174,9 @@ describe("Aegis Voice Command Center components", () => {
     render(
       <HandoffDesk
         handoffs={[MOCK_HANDOFF]}
-        busyId={null}
-        dialing={false}
+        pendingActions={{}}
+        supervisorName="Jordan Hayes"
+        onSupervisorNameChange={vi.fn()}
         onDial={vi.fn()}
         onClaim={onClaim}
         onResolve={onResolve}
@@ -339,8 +340,9 @@ describe("Aegis Voice Command Center components", () => {
             dial_status: "manual_join_required",
           },
         ]}
-        busyId={null}
-        dialing={false}
+        pendingActions={{}}
+        supervisorName="Jordan Hayes"
+        onSupervisorNameChange={vi.fn()}
         onDial={vi.fn()}
         onClaim={vi.fn()}
         onResolve={vi.fn()}
@@ -620,8 +622,9 @@ describe("Aegis Voice Command Center components", () => {
             dial_status: "manual_join_required",
           },
         ]}
-        busyId={null}
-        dialing={false}
+        pendingActions={{}}
+        supervisorName="Jordan Hayes"
+        onSupervisorNameChange={vi.fn()}
         onDial={vi.fn()}
         onClaim={vi.fn()}
         onResolve={vi.fn()}
@@ -1196,7 +1199,7 @@ describe("Aegis Voice Command Center components", () => {
             active_calls: 2,
             total_calls: 2,
             queued_handoffs: 0,
-            draining: false,
+            draining: drainCalls.at(-1) ?? false,
             p50_ttft_ms: 12,
             p95_ttft_ms: 40,
             ttft_budget_ms: 500,
@@ -1320,8 +1323,9 @@ describe("Aegis Voice Command Center components", () => {
             conference_room: "aegis-handoff-HO-TEST1234",
           },
         ]}
-        busyId={null}
-        dialing={false}
+        pendingActions={{}}
+        supervisorName="Jordan Hayes"
+        onSupervisorNameChange={vi.fn()}
         onDial={vi.fn()}
         onClaim={vi.fn()}
         onResolve={vi.fn()}
@@ -1926,8 +1930,9 @@ describe("Operator console never shows wrong or stale state", () => {
     const desk = (handoffs: HandoffRecord[]) => (
       <HandoffDesk
         handoffs={handoffs}
-        busyId={null}
-        dialing={false}
+        pendingActions={{}}
+        supervisorName="Jordan Hayes"
+        onSupervisorNameChange={vi.fn()}
         onDial={vi.fn()}
         onClaim={onClaim}
         onResolve={vi.fn()}
@@ -2009,8 +2014,9 @@ describe("Operator console never shows wrong or stale state", () => {
       const { unmount } = render(
         <HandoffDesk
           handoffs={[{ ...CLAIMED_HANDOFF, dial_status }]}
-          busyId={null}
-          dialing={false}
+          pendingActions={{}}
+          supervisorName="Jordan Hayes"
+          onSupervisorNameChange={vi.fn()}
           onDial={vi.fn()}
           onClaim={vi.fn()}
           onResolve={vi.fn()}
@@ -2138,6 +2144,136 @@ describe("Operator console never shows wrong or stale state", () => {
     expectClosedCallsOnly();
     await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
     expectClosedCallsOnly();
+  });
+
+  it("keeps each case locked while its own request runs, and names the case in its error", async () => {
+    const firstCase = { ...CLAIMED_HANDOFF, handoff_id: "HO-FIRST" };
+    const secondCase = { ...MOCK_HANDOFF, handoff_id: "HO-SECOND" };
+    const redial = deferred<Response>();
+    const posts: string[] = [];
+    stubConsole((url) => {
+      if (url === "/api/ops/handoffs") return json({ handoffs: [firstCase, secondCase] });
+      if (!/\/(dial|claim|resolve)$/.test(url)) return undefined;
+      posts.push(url);
+      return url.endsWith("/dial") ? redial.promise : stalled();
+    });
+    await openConsole(/handoff queue/i);
+    const open = (id: string) => fireEvent.click(screen.getByRole("button", { name: new RegExp(id) }));
+    const pressAll = () => {
+      for (const name of [/specialist/i, /claim handoff/i, /resolve escalation/i]) {
+        const button = screen.queryByRole("button", { name });
+        if (button) fireEvent.click(button);
+      }
+    };
+    fireEvent.click(screen.getByRole("button", { name: "Call specialist again" }));
+    open("HO-SECOND");
+    fireEvent.click(screen.getByRole("button", { name: /claim handoff/i }));
+    pressAll();
+    open("HO-FIRST");
+    expect(screen.getByRole("button", { name: "Calling specialist…" })).toHaveAttribute("aria-disabled", "true");
+    pressAll();
+    expect(posts).toEqual(["/api/ops/handoffs/HO-FIRST/dial", "/api/ops/handoffs/HO-SECOND/claim"]);
+
+    open("HO-SECOND");
+    await act(async () => redial.resolve(json({ detail: "Handoff is already resolved." }, 409)));
+    expect(screen.getByRole("alert")).toHaveTextContent("Handoff HO-FIRST: Handoff is already resolved.");
+    expect(screen.getByRole("button", { name: /claim handoff/i })).toHaveAttribute("aria-disabled", "true");
+    open("HO-FIRST");
+    expect(screen.getByRole("button", { name: "Call specialist again" })).toHaveAttribute("aria-disabled", "false");
+  });
+
+  it("keeps the supervisor name when the operator leaves the desk and comes back", async () => {
+    stubConsole((url) => (url === "/api/ops/handoffs" ? json({ handoffs: [MOCK_HANDOFF] }) : undefined));
+    await openConsole(/handoff queue/i);
+    fireEvent.change(screen.getByLabelText("Supervisor name"), { target: { value: "Sam Okoro" } });
+    fireEvent.click(screen.getAllByRole("button", { name: /eval lab/i })[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: /handoff queue/i })[0]);
+    expect(screen.getByLabelText("Supervisor name")).toHaveValue("Sam Okoro");
+  });
+
+  it("offers to ring again when a restart cut off the specialist call", async () => {
+    vi.useFakeTimers();
+    try {
+      let handoff: HandoffRecord = { ...CLAIMED_HANDOFF, dial_status: "specialist_dialing" };
+      stubConsole((url) => (url === "/api/ops/handoffs" ? json({ handoffs: [handoff] }) : undefined));
+      await openConsole(/handoff queue/i);
+      expect(screen.getByRole("status")).toHaveTextContent("The specialist phone has been called.");
+      handoff = CLAIMED_HANDOFF;
+      await act(() => vi.advanceTimersByTimeAsync(32_000));
+      expect(screen.getByRole("button", { name: "Call specialist again" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps reporting an outage when an older refresh answers after the one that failed", async () => {
+    const older = deferred<Response>();
+    const reads = [json({ handoffs: [] }), older.promise];
+    stubConsole((url) =>
+      url === "/api/ops/handoffs" ? (reads.shift() ?? json({ detail: "db down" }, 503)) : undefined,
+    );
+    await openConsole();
+    const refresh = screen.getByRole("button", { name: "Refresh call roster" });
+    for (let i = 0; i < 2; i += 1) {
+      await act(async () => {
+        fireEvent.click(refresh);
+      });
+    }
+    expect(screen.getByRole("alert")).toHaveTextContent("Backend unreachable");
+    await act(async () => older.resolve(json({ handoffs: [] })));
+    expect(screen.getByRole("alert")).toHaveTextContent("Backend unreachable");
+  });
+
+  it("keeps showing a drained node when an older status read answers late", async () => {
+    const older = deferred<Response>();
+    const status = (draining: boolean) => json({ draining, ttft_budget_ms: 500, ttft_warn_ms: 700 });
+    const reads = [status(false), older.promise];
+    stubConsole((url) => {
+      if (url === "/api/ops/admin/drain") return json({ draining: true, active_calls: 0 });
+      return url === "/api/ops/system/status" ? (reads.shift() ?? stalled()) : undefined;
+    });
+    await openConsole();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Refresh call roster" }));
+    });
+    fireEvent.click(screen.getByRole("button", { name: /drain node/i }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Confirm Drain" }));
+    });
+    expect(screen.getByRole("button", { name: /draining/i })).toBeInTheDocument();
+    await act(async () => older.resolve(status(false)));
+    expect(screen.getByRole("button", { name: /draining/i })).toBeInTheDocument();
+  });
+
+  it("shows the whole reply to a verified caller whose call the roster filter hides", async () => {
+    stubConsole((url) => {
+      const simulated = url.match(/^\/api\/ops\/calls\/(CA_SIM_\w+)$/)?.[1];
+      if (simulated) return json({ ...MOCK_CALL, call_sid: simulated });
+      const unverified = { ...SECOND_CALL, guardrail: { ...MOCK_CALL.guardrail, identity_verified: false } };
+      if (url.startsWith("/api/ops/calls/")) return json(unverified);
+      if (url === "/api/ops/calls?status_filter=CLOSED") return json({ calls: [{ ...unverified, status: "CLOSED" }] });
+      return undefined;
+    });
+    const { receive } = stubRelaySocket();
+    await openConsole(/call simulator/i);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^start call$/i }));
+    });
+    await act(async () => receive({ type: "text", token: "Hello Maya.", last: true }));
+    fireEvent.click(screen.getAllByRole("button", { name: /live operations/i })[0]);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Closed" }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByText("David Chen").closest("button")!);
+    });
+    fireEvent.click(screen.getAllByRole("button", { name: /call simulator/i })[0]);
+    quickPrompt(/Send prompt: Check my/);
+    receive({ type: "text", token: "You have ", last: false });
+    fireEvent.click(screen.getByRole("button", { name: "DTMF 4" }));
+    receive({ type: "text", token: "two charges, ", last: false });
+    receive({ type: "text", token: "both declined.", last: true });
+    expect(screen.getByRole("log")).toHaveTextContent("You have two charges, both declined.");
   });
 
   it("keeps a claim on screen when a queue read that started before it answers late", async () => {
