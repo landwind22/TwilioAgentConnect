@@ -154,6 +154,10 @@ class Settings(BaseSettings):
     def handoff_webhook_url(self) -> str:
         return f"{self.twilio_public_domain}/webhooks/handoff"
 
+    @property
+    def specialist_status_webhook_url(self) -> str:
+        return f"{self.twilio_public_domain}/webhooks/specialist-status"
+
 
 class _IsolatedSettings(Settings):
     model_config = SettingsConfigDict(env_file=None, extra="ignore")

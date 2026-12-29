@@ -9,7 +9,7 @@ from voice_agent import speech
 from voice_agent.guardrails.fsm import GuardrailState
 from voice_agent.ops.bus import OpsEventBus
 from voice_agent.security.redaction import PIIRedactor
-from voice_agent.stores.durable import DurableStore
+from voice_agent.stores.durable import AuditEvent, DurableStore
 
 
 class HandoffPacket(BaseModel):
@@ -126,16 +126,15 @@ class HandoffManager:
             "packet": packet.model_dump(),
             "created_at": packet.created_at,
         }
-        if not await self._durable.save_handoff_if_absent(record):
-            return
-        await self._ops_bus.publish("handoff_created", record)
-        await self._durable.append_audit_event(
+        audit = AuditEvent(
             call_sid=packet.call_sid,
             event_type="HANDOFF_INITIATED",
             severity="WARN",
             summary=f"Warm handoff {packet.handoff_id} queued ({packet.reason_code}).",
             metadata={"handoff_id": packet.handoff_id, "urgency": packet.urgency},
         )
+        if await self._durable.save_handoff_if_absent(record, audit):
+            await self._ops_bus.publish("handoff_created", record)
 
     async def open_packet(self, call_sid: str) -> HandoffPacket | None:
         handoff = await self._durable.get_open_handoff(call_sid)

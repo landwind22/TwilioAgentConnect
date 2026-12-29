@@ -37,7 +37,7 @@ Most hackathon voice agents are thin LLM wrappers over TTS: they hallucinate per
 ## Accomplishments That We're Proud Of
 - **59/59** backend unit/integration tests passing with `mypy --strict` (0 issues across 39 source files) and **33/33** frontend tests passing.
 - **6/6 (100%)** golden ConversationRelay WebSocket evals and **5/5** live blast-radius safety invariants verified.
-- **6 database transactions per spoken reply, down from 32** (counted over 150 turns). Protocol frames are saved once per reply, so a slow database never delays the next word.
+- **6 database transactions per spoken reply, down from 32** (counted over 150 turns). Protocol frames are saved once per reply instead of once per token.
 - Hardened WCAG 2.2 AA design system (verified contrast ratios, forced-colors, reduced-motion, `44×44px` coarse-pointer targets, Label in Name, W3C APG tabs).
 
 ## What We Learned

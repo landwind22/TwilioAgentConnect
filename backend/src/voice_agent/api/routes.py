@@ -203,9 +203,9 @@ async def _ring_specialist(handoff_id: str, request: Request) -> dict[str, Any] 
     reserved = await state.durable.reserve_handoff_dial(handoff_id, DIALING)
     if reserved is None:
         return None
-    dial_status = await state.specialist_dialer.dial(handoff_id)
-    saved = await state.durable.set_handoff_dial_status(handoff_id, dial_status)
-    updated = {**(saved or reserved), "conference_room": conference_room(handoff_id)}
+    outcome = await state.specialist_dialer.dial(handoff_id)
+    settled = await state.durable.settle_handoff_dial(handoff_id, DIALING, outcome)
+    updated = {**(settled or reserved), "conference_room": conference_room(handoff_id)}
     await state.ops_bus.publish("handoff_updated", updated)
     return updated
 

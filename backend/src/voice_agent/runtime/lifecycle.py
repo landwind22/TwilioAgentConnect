@@ -5,7 +5,7 @@ import structlog
 
 from voice_agent.ops.bus import OpsEventBus
 from voice_agent.runtime.drain import DrainController
-from voice_agent.stores.durable import DurableStore
+from voice_agent.stores.durable import AuditEvent, DurableStore
 from voice_agent.stores.hot_state import HotStateStore
 
 logger = structlog.get_logger(__name__)
@@ -39,10 +39,17 @@ class CallLifecycle:
             await self._task
         self._task = None
 
-    async def end_call(self, call_sid: str, summary: str, *, status: str = "CLOSED") -> bool:
-        if not await self._durable.close_live_call(call_sid, status):
+    async def end_call(
+        self,
+        call_sid: str,
+        summary: str,
+        *,
+        status: str = "CLOSED",
+        unchanged_since: str | None = None,
+    ) -> bool:
+        audit = AuditEvent(call_sid, "CALL_ENDED", "INFO", summary)
+        if not await self._durable.close_live_call(status, audit, unchanged_since=unchanged_since):
             return False
-        await self._durable.append_audit_event(call_sid, "CALL_ENDED", "INFO", summary)
         await self._ops_bus.publish("call_updated", {"call_sid": call_sid, "status": status})
         return True
 
@@ -55,7 +62,11 @@ class CallLifecycle:
             may_still_reconnect = await self._hot_state.get_session(call_sid) is not None
             if may_still_reconnect:
                 continue
-            ended += await self.end_call(call_sid, "Caller disconnected and did not reconnect.")
+            ended += await self.end_call(
+                call_sid,
+                "Caller disconnected and did not reconnect.",
+                unchanged_since=str(call["updated_at"]),
+            )
         return ended
 
     async def _sweep_forever(self) -> None:

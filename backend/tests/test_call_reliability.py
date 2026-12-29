@@ -22,6 +22,7 @@ from voice_agent.config import isolated_mock_settings
 from voice_agent.evals.runner import receive_turn_frames
 from voice_agent.llm.provider import (
     AnthropicStreamingProvider,
+    DeterministicMockLLMProvider,
     GeminiStreamingProvider,
     LLMChunk,
     OpenAIStreamingProvider,
@@ -823,6 +824,154 @@ async def test_late_write_cannot_reopen_a_call_that_was_handed_off() -> None:
     assert (saved["status"], saved["ended_at"]) == ("HANDOFF", "2026-12-29T00:00:00Z")
 
 
+@pytest.mark.parametrize(
+    ("call_status", "dial_status", "redial_status"),
+    [
+        ("no-answer", "specialist_dial_failed", 200),
+        ("busy", "specialist_dial_failed", 200),
+        ("completed", "specialist_dialing", 409),
+    ],
+)
+def test_specialist_who_never_answered_can_be_called_again(
+    monkeypatch: pytest.MonkeyPatch, call_status: str, dial_status: str, redial_status: int
+) -> None:
+    placed: list[dict[str, str]] = []
+
+    async def _twilio(self: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
+        placed.append(kwargs["data"])
+        return httpx.Response(201, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _twilio)
+    app = _app(
+        **TWILIO_APP,
+        twilio_phone_number="+18005550199",
+        twilio_specialist_phone="+15550107777",
+    )
+    operator = {"X-API-Key": "ops-key"}
+
+    def _from_twilio(client: TestClient, url: str, form: dict[str, str]) -> httpx.Response:
+        signature = RequestValidator("token").compute_signature(url, form)
+        return client.post(
+            httpx.URL(url).path, data=form, headers={"X-Twilio-Signature": signature}
+        )
+
+    with TestClient(app) as client:
+        failed_relay = {"CallSid": "CA_NOANS", "SessionStatus": "failed"}
+        _from_twilio(client, "https://voice.example.com/webhooks/handoff", failed_relay)
+        client.post("/api/handoffs/CA_NOANS/claim", json={}, headers=operator)
+        callback = placed[0]["StatusCallback"]
+        ended = {"CallSid": "CA_SPECIALIST", "CallStatus": call_status}
+        forged = client.post(httpx.URL(callback).path, data=ended)
+        assert _from_twilio(client, callback, ended).status_code == 204
+        (row,) = client.get("/api/handoffs", headers=operator).json()["handoffs"]
+        redial = client.post("/api/handoffs/CA_NOANS/dial", headers=operator)
+    assert forged.status_code == 403
+    assert row["dial_status"] == dial_status
+    assert redial.status_code == redial_status
+
+
+def test_call_and_handoff_are_never_saved_without_their_audit_entry() -> None:
+    app = _app()
+    with TestClient(app) as client:
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_AUDIT")
+            _verify(ws)
+            ws.close(code=1006)
+
+        async def _fail(*_: Any, **__: Any) -> None:
+            raise OSError("database unavailable")
+
+        app.state.durable.append_audit_event = _fail
+        client.post("/webhooks/handoff", data={"CallSid": "CA_AUDIT", "SessionStatus": "failed"})
+        call = client.get("/api/calls/CA_AUDIT").json()
+    assert {"HANDOFF_INITIATED", "CALL_ENDED"} <= {e["event_type"] for e in call["audit_events"]}
+    assert (call["status"], call["guardrail"]["stage"]) == ("HANDOFF", "HANDOFF_IN_PROGRESS")
+
+
+def test_sweep_leaves_a_call_that_reconnected_while_it_was_looking() -> None:
+    app = _app()
+    with TestClient(app) as client:
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_SWEEP")
+            ws.close(code=1006)
+        durable, hot_state = app.state.durable, app.state.hot_state
+        get_session = hot_state.get_session
+        assert client.portal is not None
+        client.portal.call(hot_state.delete_session, "CA_SWEEP")
+
+        async def _reconnects_after_the_check(call_sid: str) -> None:
+            assert await get_session(call_sid) is None
+            call = await durable.get_call_detail(call_sid)
+            await durable.upsert_call({**call, "caller_phone": MAYA})
+
+        hot_state.get_session = _reconnects_after_the_check
+        assert client.portal.call(app.state.lifecycle.sweep) == 0
+        assert client.get("/api/calls/CA_SWEEP").json()["status"] == "LIVE"
+        hot_state.get_session = get_session
+        assert client.portal.call(app.state.lifecycle.sweep) == 1
+        call = client.get("/api/calls/CA_SWEEP").json()
+    assert (call["status"], call["guardrail"]["stage"]) == ("CLOSED", "CLOSED")
+
+
+def test_reply_saved_after_the_interruption_still_shows_what_the_caller_heard() -> None:
+    app = _app(tool_timeout_ms=100)
+    with TestClient(app) as client:
+        durable = app.state.durable
+        append_turn, truncate = durable.append_turn, durable.truncate_assistant_turn
+        reply_is_saving, interruption_recorded = asyncio.Event(), asyncio.Event()
+
+        async def _slow_append(
+            call_sid: str, turn_id: int, role: str, *args: Any, **kw: Any
+        ) -> Any:
+            if role == "assistant":
+                reply_is_saving.set()
+                await interruption_recorded.wait()
+            return await append_turn(call_sid, turn_id, role, *args, **kw)
+
+        async def _truncate(*args: Any) -> None:
+            await truncate(*args)
+            interruption_recorded.set()
+
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_LATE_REPLY")
+            durable.append_turn, durable.truncate_assistant_turn = _slow_append, _truncate
+            ws.send_json({"type": "prompt", "voicePrompt": "hello", "last": True})
+            _wait_until(reply_is_saving.is_set)
+            ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": "For your"})
+            _wait_until(interruption_recorded.is_set)
+            _say(ws, "let me talk to a human")
+        turns = client.get("/api/calls/CA_LATE_REPLY").json()["turns"]
+    (cut_short,) = [turn for turn in turns if turn["interrupted"]]
+    assert cut_short["content"] == "For your"
+
+
+@pytest.mark.parametrize(
+    ("said", "tool", "amount"),
+    [
+        ("Bloquez ma carte", "freeze_card", None),
+        ("Débloquez ma carte", None, None),
+        ("please unfreeze my card", None, None),
+        ("unlock my card", None, None),
+        ("Je veux contester 12,50 USD", "open_fraud_dispute", 12.5),
+        ("disputa de 1.250,00 dólares", "open_fraud_dispute", 1250.0),
+        ("dispute the $4,200 charge", "open_fraud_dispute", 4200.0),
+    ],
+)
+async def test_demo_model_understands_the_opposite_request_and_local_amounts(
+    said: str, tool: str | None, amount: float | None
+) -> None:
+    chunks = [
+        chunk
+        async for chunk in DeterministicMockLLMProvider().stream_turn(
+            system_prompt="", history=[], user_text=said, verified=True, custom_parameters={}
+        )
+    ]
+    calls = [chunk for chunk in chunks if chunk.type == "tool_call"]
+    assert [chunk.tool_name for chunk in calls] == ([tool] if tool else [])
+    if amount is not None:
+        assert calls[0].tool_args["amount_usd"] == amount
+
+
 def test_unclaimed_handoff_cannot_ring_the_specialist() -> None:
     with TestClient(_app()) as client:
         client.post("/webhooks/handoff", data={"CallSid": "CA_WAIT", "SessionStatus": "failed"})
@@ -867,7 +1016,7 @@ async def test_database_from_an_earlier_release_is_upgraded_in_place(tmp_path: P
     store = SQLiteDurableStore(str(path))
     await store.init_schema()
     assert await store.list_handoffs() == []
-    assert await store.set_handoff_dial_status("missing", "specialist_dialing") is None
+    assert await store.reserve_handoff_dial("missing", "specialist_dialing") is None
     await store.close()
 
 

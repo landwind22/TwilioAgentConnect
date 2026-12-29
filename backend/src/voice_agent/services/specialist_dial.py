@@ -10,6 +10,7 @@ MANUAL_JOIN = "manual_join_required"
 DIALS_ON_CLAIM = "specialist_dial_configured"
 DIALING = "specialist_dialing"
 DIAL_FAILED = "specialist_dial_failed"
+UNANSWERED_CALL_STATUSES = frozenset({"busy", "no-answer", "failed", "canceled"})
 
 
 class SpecialistDialer:
@@ -39,6 +40,7 @@ class SpecialistDialer:
                         "To": cfg.twilio_specialist_phone,
                         "From": cfg.twilio_phone_number,
                         "Twiml": twiml,
+                        "StatusCallback": f"{cfg.specialist_status_webhook_url}/{handoff_id}",
                     },
                     auth=(cfg.twilio_account_sid, cfg.twilio_auth_token),
                 )

@@ -225,6 +225,7 @@ class TurnOrchestrator:
         self.active_turn_id = 0
         self._active_task: asyncio.Task[None] | None = None
         self._writes: dict[asyncio.Task[Any], int] = {}
+        self._heard_before_interrupt: dict[int, str] = {}
         self._unsaved_frames: list[WireFrame] = []
         self._send_lock = asyncio.Lock()
         self._persist_lock = asyncio.Lock()
@@ -562,6 +563,7 @@ class TurnOrchestrator:
         if interrupted_turn in self._persisted_assistant_turns:
             if self._history and self._history[-1]["role"] == "assistant":
                 self._history[-1]["content"] = heard
+            self._heard_before_interrupt[interrupted_turn] = heard
             await self._durable.truncate_assistant_turn(self.call_sid, interrupted_turn, heard)
         else:
             self._history.append({"role": "assistant", "content": heard})
@@ -785,6 +787,9 @@ class TurnOrchestrator:
                 latency=latency,
                 tool_events=turn.tool_events,
             )
+            heard = self._heard_before_interrupt.get(turn.turn_id)
+            if heard is not None:
+                await self._durable.truncate_assistant_turn(self.call_sid, turn.turn_id, heard)
             await self._persist_call_state()
         except Exception:
             if turn.handoff_reason:

@@ -279,7 +279,7 @@ def _map_call_summary(row: Any) -> dict[str, Any]:
         "customer_name": row["customer_name"],
         "stage": row["stage"],
         "status": row["status"],
-        "guardrail": json.loads(row["guardrail_json"]),
+        "guardrail": {**json.loads(row["guardrail_json"]), "stage": row["stage"]},
         "avg_ttft_ms": row["avg_ttft_ms"],
         "last_ttft_ms": row["last_ttft_ms"],
         "started_at": row["started_at"],
@@ -394,6 +394,36 @@ class WireFrame:
     created_at: str = field(default_factory=_utcnow_iso)
 
 
+@dataclass(frozen=True, slots=True)
+class AuditEvent:
+    call_sid: str
+    event_type: str
+    severity: str
+    summary: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+_SQLITE_INSERT_AUDIT = """
+INSERT INTO audit_events (call_sid, event_type, severity, summary, metadata_json, created_at)
+VALUES (?, ?, ?, ?, ?, ?)
+"""
+_POSTGRES_INSERT_AUDIT = """
+INSERT INTO audit_events (call_sid, event_type, severity, summary, metadata_json, created_at)
+VALUES ($1,$2,$3,$4,$5,$6)
+"""
+
+
+def _audit_values(event: AuditEvent) -> tuple[str, ...]:
+    return (
+        event.call_sid,
+        event.event_type,
+        event.severity,
+        event.summary,
+        json.dumps(event.metadata),
+        _utcnow_iso(),
+    )
+
+
 class DurableStore(Protocol):
     async def init_schema(self, *, seed_demo: bool = True) -> None: ...
 
@@ -431,7 +461,9 @@ class DurableStore(Protocol):
         self, status_filter: str | None = None, limit: int | None = None
     ) -> list[dict[str, Any]]: ...
 
-    async def close_live_call(self, call_sid: str, status: str = "CLOSED") -> bool: ...
+    async def close_live_call(
+        self, status: str, audit: AuditEvent, *, unchanged_since: str | None = None
+    ) -> bool: ...
 
     async def ping(self) -> None: ...
 
@@ -471,7 +503,7 @@ class DurableStore(Protocol):
 
     async def save_handoff(self, handoff: dict[str, Any]) -> None: ...
 
-    async def save_handoff_if_absent(self, handoff: dict[str, Any]) -> bool: ...
+    async def save_handoff_if_absent(self, handoff: dict[str, Any], audit: AuditEvent) -> bool: ...
 
     async def update_handoff_status(
         self,
@@ -482,12 +514,12 @@ class DurableStore(Protocol):
         allowed_from_statuses: tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None: ...
 
-    async def set_handoff_dial_status(
-        self, handoff_id: str, dial_status: str
-    ) -> dict[str, Any] | None: ...
-
     async def reserve_handoff_dial(
         self, handoff_id: str, dialing: str
+    ) -> dict[str, Any] | None: ...
+
+    async def settle_handoff_dial(
+        self, handoff_id: str, dialing: str, outcome: str
     ) -> dict[str, Any] | None: ...
 
     async def get_open_handoff(self, call_sid: str) -> dict[str, Any] | None: ...
@@ -682,13 +714,8 @@ class SQLiteDurableStore:
         metadata: dict[str, Any] | None = None,
     ) -> None:
         conn = await self._get_conn()
-        await conn.execute(
-            """
-            INSERT INTO audit_events (call_sid, event_type, severity, summary, metadata_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (call_sid, event_type, severity, summary, json.dumps(metadata or {}), _utcnow_iso()),
-        )
+        event = AuditEvent(call_sid, event_type, severity, summary, metadata or {})
+        await conn.execute(_SQLITE_INSERT_AUDIT, _audit_values(event))
         await conn.commit()
 
     async def append_wire_frames(self, call_sid: str, frames: Sequence[WireFrame]) -> None:
@@ -718,17 +745,22 @@ class SQLiteDurableStore:
         )
         return [_map_call_summary(r) for r in await cursor.fetchall()]
 
-    async def close_live_call(self, call_sid: str, status: str = "CLOSED") -> bool:
+    async def close_live_call(
+        self, status: str, audit: AuditEvent, *, unchanged_since: str | None = None
+    ) -> bool:
         conn = await self._get_conn()
         cursor = await conn.execute(
             """
             UPDATE calls SET status = ?, stage = ?, ended_at = updated_at
-            WHERE call_sid = ? AND status = 'LIVE'
+            WHERE call_sid = ? AND status = 'LIVE' AND updated_at = COALESCE(?, updated_at)
             """,
-            (status, _STAGE_FOR_ENDED_STATUS[status], call_sid),
+            (status, _STAGE_FOR_ENDED_STATUS[status], audit.call_sid, unchanged_since),
         )
+        closed = cursor.rowcount > 0
+        if closed:
+            await conn.execute(_SQLITE_INSERT_AUDIT, _audit_values(audit))
         await conn.commit()
-        return cursor.rowcount > 0
+        return closed
 
     async def ping(self) -> None:
         conn = await self._get_conn()
@@ -966,7 +998,7 @@ class SQLiteDurableStore:
         )
         await conn.commit()
 
-    async def save_handoff_if_absent(self, handoff: dict[str, Any]) -> bool:
+    async def save_handoff_if_absent(self, handoff: dict[str, Any], audit: AuditEvent) -> bool:
         conn = await self._get_conn()
         now = _utcnow_iso()
         cursor = await conn.execute(
@@ -989,8 +1021,11 @@ class SQLiteDurableStore:
                 now,
             ),
         )
+        inserted = cursor.rowcount > 0
+        if inserted:
+            await conn.execute(_SQLITE_INSERT_AUDIT, _audit_values(audit))
         await conn.commit()
-        return bool(cursor.rowcount and cursor.rowcount > 0)
+        return inserted
 
     async def update_handoff_status(
         self,
@@ -1025,20 +1060,6 @@ class SQLiteDurableStore:
         ).fetchone()
         return _map_handoff(row) if row is not None else None
 
-    async def set_handoff_dial_status(
-        self, handoff_id: str, dial_status: str
-    ) -> dict[str, Any] | None:
-        conn = await self._get_conn()
-        await conn.execute(
-            "UPDATE handoffs SET dial_status = ?, updated_at = ? WHERE handoff_id = ?",
-            (dial_status, _utcnow_iso(), handoff_id),
-        )
-        await conn.commit()
-        row = await (
-            await conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (handoff_id,))
-        ).fetchone()
-        return _map_handoff(row) if row is not None else None
-
     async def reserve_handoff_dial(self, handoff_id: str, dialing: str) -> dict[str, Any] | None:
         conn = await self._get_conn()
         cursor = await conn.execute(
@@ -1047,8 +1068,22 @@ class SQLiteDurableStore:
             (dialing, _utcnow_iso(), handoff_id, dialing),
         )
         await conn.commit()
-        if cursor.rowcount == 0:
-            return None
+        return await self._get_handoff(handoff_id) if cursor.rowcount else None
+
+    async def settle_handoff_dial(
+        self, handoff_id: str, dialing: str, outcome: str
+    ) -> dict[str, Any] | None:
+        conn = await self._get_conn()
+        cursor = await conn.execute(
+            "UPDATE handoffs SET dial_status = ?, updated_at = ? "
+            "WHERE handoff_id = ? AND dial_status = ?",
+            (outcome, _utcnow_iso(), handoff_id, dialing),
+        )
+        await conn.commit()
+        return await self._get_handoff(handoff_id) if cursor.rowcount else None
+
+    async def _get_handoff(self, handoff_id: str) -> dict[str, Any] | None:
+        conn = await self._get_conn()
         row = await (
             await conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (handoff_id,))
         ).fetchone()
@@ -1301,18 +1336,8 @@ class PostgresDurableStore:
     ) -> None:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO audit_events (call_sid, event_type, severity, summary, metadata_json, created_at)
-                VALUES ($1,$2,$3,$4,$5,$6)
-                """,
-                call_sid,
-                event_type,
-                severity,
-                summary,
-                json.dumps(metadata or {}),
-                _utcnow_iso(),
-            )
+            event = AuditEvent(call_sid, event_type, severity, summary, metadata or {})
+            await conn.execute(_POSTGRES_INSERT_AUDIT, *_audit_values(event))
 
     async def append_wire_frames(self, call_sid: str, frames: Sequence[WireFrame]) -> None:
         pool = await self._get_pool()
@@ -1344,18 +1369,24 @@ class PostgresDurableStore:
             )
         return [_map_call_summary(r) for r in rows]
 
-    async def close_live_call(self, call_sid: str, status: str = "CLOSED") -> bool:
+    async def close_live_call(
+        self, status: str, audit: AuditEvent, *, unchanged_since: str | None = None
+    ) -> bool:
         pool = await self._get_pool()
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             closed = await conn.fetchval(
                 """
                 UPDATE calls SET status = $1, stage = $2, ended_at = updated_at
-                WHERE call_sid = $3 AND status = 'LIVE' RETURNING call_sid
+                WHERE call_sid = $3 AND status = 'LIVE' AND updated_at = COALESCE($4, updated_at)
+                RETURNING call_sid
                 """,
                 status,
                 _STAGE_FOR_ENDED_STATUS[status],
-                call_sid,
+                audit.call_sid,
+                unchanged_since,
             )
+            if closed is not None:
+                await conn.execute(_POSTGRES_INSERT_AUDIT, *_audit_values(audit))
         return closed is not None
 
     async def ping(self) -> None:
@@ -1570,10 +1601,10 @@ class PostgresDurableStore:
                 now,
             )
 
-    async def save_handoff_if_absent(self, handoff: dict[str, Any]) -> bool:
+    async def save_handoff_if_absent(self, handoff: dict[str, Any], audit: AuditEvent) -> bool:
         pool = await self._get_pool()
         now = _utcnow_iso()
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
             inserted = await conn.fetchval(
                 """
                 INSERT INTO handoffs (
@@ -1593,7 +1624,9 @@ class PostgresDurableStore:
                 handoff.get("created_at", now),
                 now,
             )
-            return inserted is not None
+            if inserted is not None:
+                await conn.execute(_POSTGRES_INSERT_AUDIT, *_audit_values(audit))
+        return inserted is not None
 
     async def update_handoff_status(
         self,
@@ -1646,20 +1679,6 @@ class PostgresDurableStore:
                     )
         return _map_handoff(row) if row is not None else None
 
-    async def set_handoff_dial_status(
-        self, handoff_id: str, dial_status: str
-    ) -> dict[str, Any] | None:
-        pool = await self._get_pool()
-        async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "UPDATE handoffs SET dial_status = $1, updated_at = $2 "
-                "WHERE handoff_id = $3 RETURNING *",
-                dial_status,
-                _utcnow_iso(),
-                handoff_id,
-            )
-        return _map_handoff(row) if row is not None else None
-
     async def reserve_handoff_dial(self, handoff_id: str, dialing: str) -> dict[str, Any] | None:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
@@ -1669,6 +1688,21 @@ class PostgresDurableStore:
                 dialing,
                 _utcnow_iso(),
                 handoff_id,
+            )
+        return _map_handoff(row) if row is not None else None
+
+    async def settle_handoff_dial(
+        self, handoff_id: str, dialing: str, outcome: str
+    ) -> dict[str, Any] | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "UPDATE handoffs SET dial_status = $1, updated_at = $2 "
+                "WHERE handoff_id = $3 AND dial_status = $4 RETURNING *",
+                outcome,
+                _utcnow_iso(),
+                handoff_id,
+                dialing,
             )
         return _map_handoff(row) if row is not None else None
 

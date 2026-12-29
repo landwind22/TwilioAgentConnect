@@ -8,9 +8,12 @@ from typing import Any, Literal, Protocol
 from voice_agent import speech
 from voice_agent.config import Settings
 
-_DOLLAR_AMOUNT_RE = re.compile(r"\$\s*([\d,]+(?:\.\d{1,2})?)")
-_NAMED_AMOUNT_RE = re.compile(r"\b([\d,]+(?:\.\d{1,2})?)\s*(?:dollars?|usd)\b", re.IGNORECASE)
-_PLAIN_AMOUNT_RE = re.compile(r"\b([\d,]+(?:\.\d{1,2})?)\b")
+_DOTTED_THOUSANDS = r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?"
+_AMOUNT = rf"({_DOTTED_THOUSANDS}|[\d,]+(?:\.\d{{1,2}})?)"
+_DOLLAR_AMOUNT_RE = re.compile(rf"\$\s*{_AMOUNT}")
+_NAMED_AMOUNT_RE = re.compile(rf"\b{_AMOUNT}\s*(?:d[oó]lar(?:es)?|dollars?|usd)\b", re.IGNORECASE)
+_PLAIN_AMOUNT_RE = re.compile(rf"\b{_AMOUNT}\b")
+_DECIMAL_COMMA_RE = re.compile(rf"{_DOTTED_THOUSANDS}|[\d,]*,\d{{1,2}}")
 MAX_CUSTOM_DELAY_MS = 5000
 MAX_TOKEN_DELAY_MS = 250
 MAX_REPLY_TOKENS = 300
@@ -42,6 +45,8 @@ _FREEZE_PHRASES = (
     "bloquez ma carte",
     "bloquer ma carte",
 )
+# The word boundary keeps "unfreeze", "unlock my card" and "débloquez ma carte" from matching.
+_FREEZE_RE = re.compile(rf"\b(?:{'|'.join(_FREEZE_PHRASES)})")
 _DISPUTE_PHRASES = (
     "dispute",
     "chargeback",
@@ -71,15 +76,21 @@ def _parse_bounded_int(value: Any, *, default: int, maximum: int) -> int:
         return default
 
 
+def _parse_amount(raw: str) -> float:
+    if _DECIMAL_COMMA_RE.fullmatch(raw):
+        raw = ".".join(raw.replace(".", "").rsplit(",", 1))
+    return float(raw.replace(",", "") or 0)
+
+
 def _extract_dispute_amount(user_text: str) -> float:
     for pattern in (_DOLLAR_AMOUNT_RE, _NAMED_AMOUNT_RE):
         match = pattern.search(user_text)
         if match:
-            value = float(match.group(1).replace(",", ""))
+            value = _parse_amount(match.group(1))
             if value > 0:
                 return value
     for match in _PLAIN_AMOUNT_RE.finditer(user_text):
-        candidate = float(match.group(1).replace(",", ""))
+        candidate = _parse_amount(match.group(1))
         if candidate > 0:
             return candidate
     return 1840.0
@@ -197,7 +208,7 @@ class DeterministicMockLLMProvider:
             yield LLMChunk(type="done")
             return
 
-        if any(phrase in lowered for phrase in _FREEZE_PHRASES):
+        if _FREEZE_RE.search(lowered):
             yield LLMChunk(
                 type="tool_call",
                 tool_name="freeze_card",

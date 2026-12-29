@@ -168,7 +168,7 @@ Point your Twilio Voice number webhook to `POST https://<your-domain>/twiml` and
 ### Warm Handoff Specialist Conference Join
 1. When a call escalates, Twilio posts `HandoffData` to `POST /webhooks/handoff`. The caller waits in an isolated `<Conference>` named `aegis-handoff-{handoff_id}`. Calls that reach `POST /twiml` while the runtime is draining, and relay sessions that fail without a briefing, wait in `aegis-handoff-{CallSid}` and appear in the Handoff Desk when the durable store is reachable.
 2. In the **Handoff Desk** tab, click **Claim Handoff** (calls `POST /api/handoffs/{handoff_id}/claim`; duplicate claims return HTTP `409 Conflict`).
-3. If `TWILIO_PHONE_NUMBER` and `TWILIO_SPECIALIST_PHONE` are set, the claim rings the specialist into that room. The card shows whether the call was placed, and offers to call again when it failed.
+3. If `TWILIO_PHONE_NUMBER` and `TWILIO_SPECIALIST_PHONE` are set, the claim rings the specialist into that room. Twilio reports the result to `/webhooks/specialist-status`. If the call fails, is busy or is not answered, the card offers to call again. Voicemail counts as an answer.
 4. If either number is missing, or the dial fails, join the displayed room yourself with Twilio Flex/TaskRouter or the REST API:
 
 ```bash
