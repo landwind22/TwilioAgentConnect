@@ -2312,10 +2312,12 @@ describe("Operator console never shows wrong or stale state", () => {
     }
   });
 
-  it("does not show the last operator's call while the next operator's copy loads", async () => {
+  it("does not show the last operator's call or queue while the next operator's copy loads", async () => {
     let answer: () => Response | Promise<Response> = () => json(MOCK_CALL);
+    let queue: () => Response | Promise<Response> = () => json({ handoffs: [MOCK_HANDOFF] });
     stubConsole((url) => {
       if (url === "/api/ops-auth") return json({ authenticated: true, auth_required: true });
+      if (url === "/api/ops/handoffs") return queue();
       return url === "/api/ops/calls/CA_UI_1" ? answer() : undefined;
     });
     const { receive } = stubRelaySocket();
@@ -2327,12 +2329,15 @@ describe("Operator console never shows wrong or stale state", () => {
       target: { value: "next-operator-key" },
     });
     answer = stalled;
+    queue = stalled;
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     });
     expect(screen.queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
     expect(screen.queryByText("Card frozen.")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /force handoff/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: /handoff queue/i })[0]);
+    expect(screen.queryByRole("button", { name: /claim handoff/i })).not.toBeInTheDocument();
   });
 
   it("keeps a reported dial failure when the answer to the redial arrives after it", async () => {

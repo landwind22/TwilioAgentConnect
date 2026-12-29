@@ -513,8 +513,10 @@ class DurableStore(Protocol):
 
     async def save_handoff(self, handoff: dict[str, Any]) -> None: ...
 
-    async def save_handoff_if_absent(self, handoff: dict[str, Any], audit: AuditEvent) -> bool:
-        """Refuses a second open handoff for the same call."""
+    async def save_handoff_if_absent(
+        self, handoff: dict[str, Any], audit: AuditEvent
+    ) -> dict[str, Any] | None:
+        """Returns the handoff that the call already has, or None if this one was saved."""
         ...
 
     async def update_handoff_status(
@@ -1021,22 +1023,28 @@ class SQLiteDurableStore:
                 ),
             )
 
-    async def save_handoff_if_absent(self, handoff: dict[str, Any], audit: AuditEvent) -> bool:
+    async def save_handoff_if_absent(
+        self, handoff: dict[str, Any], audit: AuditEvent
+    ) -> dict[str, Any] | None:
         async with self._transaction() as conn:
-            waiting = await conn.execute(
-                "SELECT 1 FROM handoffs WHERE call_sid = ? AND status <> 'RESOLVED'",
-                (handoff["call_sid"],),
-            )
-            if await waiting.fetchone() is not None:
-                return False
-            now = _utcnow_iso()
             cursor = await conn.execute(
+                """
+                SELECT * FROM handoffs
+                WHERE call_sid = ? AND (handoff_id = ? OR status <> 'RESOLVED')
+                ORDER BY status = 'RESOLVED', handoff_id <> ?, created_at LIMIT 1
+                """,
+                (handoff["call_sid"], handoff["handoff_id"], handoff["handoff_id"]),
+            )
+            held = await cursor.fetchone()
+            if held is not None:
+                return _map_handoff(held)
+            now = _utcnow_iso()
+            await conn.execute(
                 """
                 INSERT INTO handoffs (
                     handoff_id, call_sid, reason_code, urgency, status, claimed_by,
                     packet_json, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(handoff_id) DO NOTHING
                 """,
                 (
                     handoff["handoff_id"],
@@ -1050,10 +1058,8 @@ class SQLiteDurableStore:
                     now,
                 ),
             )
-            inserted = cursor.rowcount > 0
-            if inserted:
-                await conn.execute(_SQLITE_INSERT_AUDIT, _audit_values(audit))
-        return inserted
+            await conn.execute(_SQLITE_INSERT_AUDIT, _audit_values(audit))
+        return None
 
     async def update_handoff_status(
         self,
@@ -1648,27 +1654,32 @@ class PostgresDurableStore:
                 now,
             )
 
-    async def save_handoff_if_absent(self, handoff: dict[str, Any], audit: AuditEvent) -> bool:
+    async def save_handoff_if_absent(
+        self, handoff: dict[str, Any], audit: AuditEvent
+    ) -> dict[str, Any] | None:
         pool = await self._get_pool()
         now = _utcnow_iso()
         async with pool.acquire() as conn, conn.transaction():
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", handoff["call_sid"]
             )
-            waiting = await conn.fetchval(
-                "SELECT 1 FROM handoffs WHERE call_sid = $1 AND status <> 'RESOLVED'",
+            held = await conn.fetchrow(
+                """
+                SELECT * FROM handoffs
+                WHERE call_sid = $2 AND (handoff_id = $1 OR status <> 'RESOLVED')
+                ORDER BY status = 'RESOLVED', handoff_id <> $1, created_at LIMIT 1
+                """,
+                handoff["handoff_id"],
                 handoff["call_sid"],
             )
-            if waiting is not None:
-                return False
-            inserted = await conn.fetchval(
+            if held is not None:
+                return _map_handoff(held)
+            await conn.execute(
                 """
                 INSERT INTO handoffs (
                     handoff_id, call_sid, reason_code, urgency, status, claimed_by,
                     packet_json, created_at, updated_at
                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-                ON CONFLICT(handoff_id) DO NOTHING
-                RETURNING handoff_id
                 """,
                 handoff["handoff_id"],
                 handoff["call_sid"],
@@ -1680,9 +1691,8 @@ class PostgresDurableStore:
                 handoff.get("created_at", now),
                 now,
             )
-            if inserted is not None:
-                await conn.execute(_POSTGRES_INSERT_AUDIT, *_audit_values(audit))
-        return inserted is not None
+            await conn.execute(_POSTGRES_INSERT_AUDIT, *_audit_values(audit))
+        return None
 
     async def update_handoff_status(
         self,

@@ -1373,9 +1373,15 @@ def test_reply_saved_after_the_interruption_still_shows_what_the_caller_heard() 
         ("Je veux contester 12,50 USD", "open_fraud_dispute", 12.5),
         ("disputa de 1.250,00 dólares", "open_fraud_dispute", 1250.0),
         ("Je veux contester 4 200,00 dollars", "open_fraud_dispute", 4200.0),
+        ("dispute 12.50 200 days after the charge", "open_fraud_dispute", 12.5),
         ("dispute the $4,200 charge", "open_fraud_dispute", 4200.0),
         ("dispute $0,000,000,000,100,000.00", "open_fraud_dispute", 100000.0),
         ("dispute 0 000 000 000 100 000 dollars", "open_fraud_dispute", 100000.0),
+        (
+            f"dispute $0{'\u202f000' * 8}\u202f001\u202f000\u202f000",
+            "open_fraud_dispute",
+            1000000.0,
+        ),
     ],
 )
 async def test_demo_model_understands_the_opposite_request_and_local_amounts(
@@ -1609,7 +1615,39 @@ async def test_handoff_is_not_saved_when_its_audit_entry_fails(failure: BaseExce
     connection.execute = execute  # type: ignore[method-assign]
     await store.append_memory(MAYA, "Another writer commits.")
     assert await store.list_handoffs() == []
-    assert await store.save_handoff_if_absent(handoff, audit)
+    assert await store.save_handoff_if_absent(handoff, audit) is None
+    assert len(await store.list_handoffs()) == 1
+    await store.close()
+
+
+async def test_a_call_keeps_the_case_it_already_has() -> None:
+    store = SQLiteDurableStore(":memory:")
+    await store.init_schema()
+
+    async def _save(call_sid: str, handoff_id: str) -> str | None:
+        held = await store.save_handoff_if_absent(
+            {
+                "handoff_id": handoff_id,
+                "call_sid": call_sid,
+                "reason_code": "runtime_error",
+                "urgency": "HIGH",
+                "status": "QUEUED",
+                "packet": {},
+            },
+            AuditEvent(call_sid, "HANDOFF_INITIATED", "WARN", "Queued."),
+        )
+        return held["handoff_id"] if held else None
+
+    assert await _save("CA_1", "HO-A") is None
+    assert await _save("CA_1", "HO-B") == "HO-A"
+    await store.update_handoff_status("HO-A", status="RESOLVED")
+    assert await _save("CA_1", "HO-A") == "HO-A"
+    assert await _save("CA_1", "HO-B") is None
+
+    connection = await store._get_conn()
+    await connection.execute("UPDATE handoffs SET status = 'QUEUED'")
+    assert await _save("CA_1", "HO-B") == "HO-B"
+    assert await _save("CA_1", "HO-C") == "HO-A"
     await store.close()
 
 

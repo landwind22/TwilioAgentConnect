@@ -210,6 +210,7 @@ export default function CommandCenterPage() {
       setActionError(null);
       setLoadingCalls(false);
       setSelectedDetail(null);
+      setHandoffs([]);
       setLoadingDetail(false);
       setDetailError(null);
       setPendingHandoffSid(null);

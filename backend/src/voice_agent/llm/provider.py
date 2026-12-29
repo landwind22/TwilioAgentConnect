@@ -8,13 +8,16 @@ from typing import Any, Literal, Protocol
 from voice_agent import speech
 from voice_agent.config import Settings
 
-_GROUPED_THOUSANDS = r"\d{1,3}(?:[. \u00a0\u202f]\d{3}){1,9}(?:,\d{1,2})?"
 # Possessive, and never starting inside a number, so a long one is read whole and in linear time.
-_AMOUNT = rf"(?<!\d)(?<!\d,)({_GROUPED_THOUSANDS}|\d++(?:,\d++)*+(?:\.\d{{1,2}})?)"
+_NUMBER_START = r"(?<!\d)(?<!\d,)"
+_GROUPED_THOUSANDS_RE = re.compile(
+    rf"{_NUMBER_START}(?<!\d\.)\d{{1,3}}(?:[. \u00a0\u202f]\d{{3}}(?!\d))++(?:,\d{{1,2}})?"
+)
+_AMOUNT = rf"{_NUMBER_START}(\d++(?:,\d++)*+(?:\.\d{{1,2}})?)"
 _DOLLAR_AMOUNT_RE = re.compile(rf"\$\s*{_AMOUNT}")
 _NAMED_AMOUNT_RE = re.compile(rf"\b{_AMOUNT}\s*(?:d[oó]lar(?:es)?|dollars?|usd)\b", re.IGNORECASE)
 _PLAIN_AMOUNT_RE = re.compile(rf"\b{_AMOUNT}\b")
-_DECIMAL_COMMA_RE = re.compile(rf"{_GROUPED_THOUSANDS}|[\d,]*,\d{{1,2}}")
+_DECIMAL_COMMA_RE = re.compile(r"[\d,]*,\d{1,2}")
 MAX_CUSTOM_DELAY_MS = 5000
 MAX_TOKEN_DELAY_MS = 250
 MAX_REPLY_TOKENS = 300
@@ -77,13 +80,18 @@ def _parse_bounded_int(value: Any, *, default: int, maximum: int) -> int:
         return default
 
 
+def _join_thousands(match: re.Match[str]) -> str:
+    return re.sub(r"[.\s]", "", match[0]).replace(",", ".")
+
+
 def _parse_amount(raw: str) -> float:
     if _DECIMAL_COMMA_RE.fullmatch(raw):
-        raw = ".".join(re.sub(r"[.\s]", "", raw).rsplit(",", 1))
+        raw = ".".join(raw.rsplit(",", 1))
     return float(raw.replace(",", "") or 0)
 
 
 def _extract_dispute_amount(user_text: str) -> float:
+    user_text = _GROUPED_THOUSANDS_RE.sub(_join_thousands, user_text)
     for pattern in (_DOLLAR_AMOUNT_RE, _NAMED_AMOUNT_RE):
         match = pattern.search(user_text)
         if match:

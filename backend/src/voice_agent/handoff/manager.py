@@ -134,10 +134,11 @@ class HandoffManager:
             summary=f"Warm handoff {packet.handoff_id} queued ({packet.reason_code}).",
             metadata={"handoff_id": packet.handoff_id, "urgency": packet.urgency},
         )
-        if await self._durable.save_handoff_if_absent(record, audit):
-            await self._ops_bus.publish("handoff_created", record)
-            return packet
-        return await self.open_packet(packet.call_sid) or packet
+        held = await self._durable.save_handoff_if_absent(record, audit)
+        if held is not None:
+            return HandoffPacket.model_validate(held["packet"])
+        await self._ops_bus.publish("handoff_created", record)
+        return packet
 
     async def open_packet(self, call_sid: str) -> HandoffPacket | None:
         handoff = await self._durable.get_open_handoff(call_sid)
