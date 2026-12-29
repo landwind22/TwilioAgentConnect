@@ -212,12 +212,16 @@ async def dial_specialist_again(handoff_id: str, request: Request) -> dict[str, 
 
 async def _ring_specialist(handoff_id: str, request: Request) -> bool:
     state = request.app.state
-    if not await state.durable.reserve_handoff_dial(handoff_id):
+    attempt = await state.durable.reserve_handoff_dial(handoff_id)
+    if attempt is None:
         return False
-    outcome = await state.specialist_dialer.dial(handoff_id)
-    settled = await state.durable.settle_handoff_dial(handoff_id, outcome)
-    if settled is not None:
-        await state.ops_bus.publish("handoff_updated", _with_dial_details(settled, request))
+    outcome = await state.specialist_dialer.dial(handoff_id, attempt)
+    if outcome == DIAL_RESERVED:
+        handoff = await state.durable.get_handoff(handoff_id)
+    else:
+        handoff = await state.durable.settle_handoff_dial(handoff_id, attempt, outcome)
+    if handoff is not None:
+        await state.ops_bus.publish("handoff_updated", _with_dial_details(handoff, request))
     return True
 
 

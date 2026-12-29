@@ -150,6 +150,10 @@ def _instant_latency(total_ms: float) -> dict[str, Any]:
     }
 
 
+def _unconfirmed(tool_name: str) -> str:
+    return f"{tool_name} outcome unconfirmed, check before retrying"
+
+
 def _describe_action(outcome: ToolOutcome, *, mutates: bool) -> str | None:
     if outcome.ok:
         if outcome.data.get("already_frozen"):
@@ -159,7 +163,7 @@ def _describe_action(outcome: ToolOutcome, *, mutates: bool) -> str | None:
         return f"{outcome.tool_name} no_op"
     if outcome.policy_code in ("TOOL_TIMEOUT", "TOOL_ERROR"):
         if mutates:
-            return f"{outcome.tool_name} outcome unconfirmed, check before retrying"
+            return _unconfirmed(outcome.tool_name)
         return f"{outcome.tool_name} failed"
     return None
 
@@ -226,6 +230,7 @@ class TurnOrchestrator:
         self._writes: dict[asyncio.Task[Any], int] = {}
         self._heard_before_interrupt: dict[int, str] = {}
         self._promised_transfer: str | None = None
+        self._unfinished_write: str | None = None
         self._unsaved_frames: list[WireFrame] = []
         self._send_lock = asyncio.Lock()
         self._persist_lock = asyncio.Lock()
@@ -294,6 +299,11 @@ class TurnOrchestrator:
         return True
 
     async def _save_session(self, ttl_seconds: int) -> bool:
+        actions = list(self._executed_actions)
+        promised_transfer = self._promised_transfer
+        if self._unfinished_write is not None:
+            actions.append(_unconfirmed(self._unfinished_write))
+            promised_transfer = promised_transfer or "runtime_error"
         return await self._hot_state.save_session(
             self.call_sid,
             {
@@ -304,11 +314,26 @@ class TurnOrchestrator:
                 "identity_verified": self.guardrails.state.identity_verified,
                 "dtmf_buffer_len": len(self._dtmf_buffer),
                 "guardrail": self.guardrails.state.model_dump(),
-                "executed_actions": list(self._executed_actions),
+                "executed_actions": actions,
                 "active_language": self._active_language,
+                "promised_transfer": promised_transfer,
             },
             ttl_seconds=ttl_seconds,
         )
+
+    async def _save_transfer_intent(self) -> None:
+        """A reconnect that arrives before this connection closes reads the intent from here."""
+        try:
+            await asyncio.wait_for(
+                self._save_session(self._settings.session_ttl_seconds),
+                timeout=TRANSFER_LOOKUP_BUDGET_SECONDS,
+            )
+        except Exception as exc:
+            logger.warning(
+                "transfer_intent_not_saved",
+                call_sid=self.call_sid,
+                error_type=type(exc).__name__,
+            )
 
     async def _claim_session(self) -> dict[str, Any] | None:
         held = await self._hot_state.claim_session(
@@ -425,6 +450,9 @@ class TurnOrchestrator:
                     "reconnect_attempt": event.reconnect_attempt,
                 },
             )
+            self._promised_transfer = existing_session.get("promised_transfer")
+            if await self._keep_promise():
+                return
             self.active_turn_id += 1
             reconnect_greeting = self._say(
                 speech.RECONNECT_VERIFIED
@@ -607,19 +635,23 @@ class TurnOrchestrator:
                 "duration_ms": event.duration_until_interrupt_ms,
             },
         )
-        if self._promised_transfer:
-            await self.trigger_warm_handoff(self._promised_transfer)
+        await self._keep_promise()
+
+    async def _keep_promise(self) -> bool:
+        if not self._promised_transfer:
+            return False
+        await self.trigger_warm_handoff(self._promised_transfer)
+        return True
 
     async def handle_dtmf(self, event: DtmfEvent) -> None:
         if self._is_terminal_or_handoff():
             return
         masked_digit = "#" if event.digit == "#" else "*"
         await self._record_frame("inbound", "dtmf", {"type": "dtmf", "digit": masked_digit})
-        if self.guardrails.state.identity_verified:
+        if await self._keep_promise() or self.guardrails.state.identity_verified:
             return
         await self.cancel_active_turn()
-        if self._promised_transfer:
-            await self.trigger_warm_handoff(self._promised_transfer)
+        if await self._keep_promise():
             return
         if event.digit == "*":
             self._dtmf_buffer.clear()
@@ -695,8 +727,7 @@ class TurnOrchestrator:
         if self._is_terminal_or_handoff() or not event.last:
             return
         await self.cancel_active_turn()
-        if self._promised_transfer:
-            await self.trigger_warm_handoff(self._promised_transfer)
+        if await self._keep_promise():
             return
         self.active_turn_id += 1
         turn_id = self.active_turn_id
@@ -944,6 +975,9 @@ class TurnOrchestrator:
                 metadata={"tool": spec.name, "filler": phrase},
             )
 
+        if spec.mutates and spec.handoff_on_failure:
+            self._unfinished_write = spec.name
+            await self._save_transfer_intent()
         with span_context(
             "execute_tool",
             {
@@ -967,12 +1001,15 @@ class TurnOrchestrator:
             tool_span.set_attribute("aegis.policy.code", outcome.policy_code)
             tool_span.set_attribute("aegis.tool.timed_out", outcome.timed_out)
 
-        reason = _handoff_reason_for(outcome, self.guardrails.state)
-        self._promised_transfer = reason or self._promised_transfer
-        turn.tool_ms = round(turn.tool_ms + outcome.duration_ms, 2)
         action = _describe_action(outcome, mutates=spec.mutates)
         if action is not None:
             self._executed_actions.append(action)
+        reason = _handoff_reason_for(outcome, self.guardrails.state)
+        self._promised_transfer = reason or self._promised_transfer
+        if reason or self._unfinished_write:
+            self._unfinished_write = None
+            await self._save_transfer_intent()
+        turn.tool_ms = round(turn.tool_ms + outcome.duration_ms, 2)
         tool_event = {
             "execution_id": f"exec_{uuid.uuid4().hex[:12]}",
             "tool_name": outcome.tool_name,
@@ -984,15 +1021,17 @@ class TurnOrchestrator:
             "timed_out": outcome.timed_out,
         }
         turn.tool_events.append(tool_event)
-        await self._durable.append_audit_event(
-            self.call_sid,
-            outcome.policy_code,
-            "INFO" if outcome.ok else ("ERROR" if outcome.timed_out else "WARN"),
-            f"Tool {outcome.tool_name}: {outcome.policy_code} ({outcome.duration_ms} ms).",
-            metadata=tool_event,
-        )
-        if reason and spec.mutates and not self._is_current(turn.turn_id):
-            await self.trigger_warm_handoff(reason, urgency="HIGH")
+        try:
+            await self._durable.append_audit_event(
+                self.call_sid,
+                outcome.policy_code,
+                "INFO" if outcome.ok else ("ERROR" if outcome.timed_out else "WARN"),
+                f"Tool {outcome.tool_name}: {outcome.policy_code} ({outcome.duration_ms} ms).",
+                metadata=tool_event,
+            )
+        finally:
+            if reason and spec.mutates and not self._is_current(turn.turn_id):
+                await self.trigger_warm_handoff(reason, urgency="HIGH")
         return outcome
 
     async def handle_info(self, event: InfoEvent) -> None:

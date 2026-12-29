@@ -75,7 +75,6 @@ export default function CommandCenterPage() {
   const [isOffline, setIsOffline] = useState(false);
   const [pendingActions, setPendingActions] = useState<Record<string, HandoffAction>>({});
   const [supervisorName, setSupervisorName] = useState(DEFAULT_SUPERVISOR);
-  const [simulatedCallSid, setSimulatedCallSid] = useState<string | null>(null);
   const [evalRunning, setEvalRunning] = useState(false);
   const [drainBusy, setDrainBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -87,8 +86,8 @@ export default function CommandCenterPage() {
   const dirtyCallSidsRef = useRef<Set<string>>(new Set());
   const detailRequestSeqRef = useRef(0);
   const refreshSeqRef = useRef(0);
+  const catalogSeqRef = useRef(0);
   const outdatedRefreshRef = useRef(0);
-  const verifiedSimulatedSidRef = useRef<string | null>(null);
   const authEpochRef = useRef(0);
   const selectedCallRef = useRef<string | null>(null);
   selectedCallRef.current = selectedCallSid;
@@ -215,9 +214,15 @@ export default function CommandCenterPage() {
       setPendingHandoffSid(null);
       setConfirmDrainOpen(false);
       setShortcutsOpen(false);
+      setSupervisorName(DEFAULT_SUPERVISOR);
     },
     [clearPendingWork],
   );
+
+  const trackSession = useCallback(() => {
+    const epoch = authEpochRef.current;
+    return () => epoch === authEpochRef.current;
+  }, []);
 
   const handleActionError = useCallback(
     (err: unknown, fallback: string, subject = "") => {
@@ -232,14 +237,16 @@ export default function CommandCenterPage() {
 
   const loadScenarios = useCallback(async () => {
     const epoch = authEpochRef.current;
+    const seq = ++catalogSeqRef.current;
+    const isStale = () => epoch !== authEpochRef.current || seq !== catalogSeqRef.current;
     setLoadingScenarios(true);
     try {
       const res = await api.listEvalScenarios();
-      if (epoch !== authEpochRef.current) return;
+      if (isStale()) return;
       setScenarios(res.scenarios);
       setCatalogError(null);
     } catch (err) {
-      if (epoch !== authEpochRef.current) return;
+      if (isStale()) return;
       if (err instanceof ApiError && err.status === 401) {
         handleAuthRequired();
         return;
@@ -250,7 +257,7 @@ export default function CommandCenterPage() {
           : "Failed to load evaluation scenarios.",
       );
     } finally {
-      if (epoch === authEpochRef.current) setLoadingScenarios(false);
+      if (!isStale()) setLoadingScenarios(false);
     }
   }, [handleAuthRequired]);
 
@@ -371,10 +378,10 @@ export default function CommandCenterPage() {
 
   // The server reports a dial that a restart cut off as failed after 30 seconds, without an event.
   useEffect(() => {
-    if (!dialingHandoffs) return;
-    const id = setTimeout(() => void refreshAll(), DIAL_RECHECK_MS);
-    return () => clearTimeout(id);
-  }, [dialingHandoffs, refreshAll]);
+    if (authState !== "authenticated" || !dialingHandoffs) return;
+    const id = setInterval(() => void refreshAll(), DIAL_RECHECK_MS);
+    return () => clearInterval(id);
+  }, [authState, dialingHandoffs, refreshAll]);
 
   const handleOpsEvent = useCallback(
     (event: OpsEvent) => {
@@ -428,12 +435,15 @@ export default function CommandCenterPage() {
 
   const executeForceHandoff = useCallback(
     async (callSid: string) => {
+      const isSameSession = trackSession();
       setActionError(null);
       setForcingHandoff(true);
       try {
         await api.forceHandoff(callSid);
+        if (!isSameSession()) return;
         setAnnouncement(`Warm handoff requested for ${callSid}.`);
       } catch (err) {
+        if (!isSameSession()) return;
         handleActionError(err, "Failed to force handoff.");
         if (!(err instanceof ApiError && err.status === 404)) return;
       } finally {
@@ -443,7 +453,7 @@ export default function CommandCenterPage() {
       void refreshAll();
       void refreshCallDetail(callSid);
     },
-    [handleActionError, refreshAll, refreshCallDetail],
+    [handleActionError, refreshAll, refreshCallDetail, trackSession],
   );
 
   const requestForceHandoff = useCallback((callSid: string) => {
@@ -457,10 +467,12 @@ export default function CommandCenterPage() {
       request: () => Promise<HandoffRecord>,
       outcome = "",
     ) => {
+      const isSameSession = trackSession();
       setActionError(null);
       setPendingActions((prev) => ({ ...prev, [id]: action }));
       try {
         const updated = await request();
+        if (!isSameSession()) return;
         outdatedRefreshRef.current = refreshSeqRef.current;
         setHandoffs((prev) =>
           prev.map((item) => (item.handoff_id === id ? { ...item, ...updated } : item)),
@@ -470,6 +482,7 @@ export default function CommandCenterPage() {
           setActionError(`Handoff ${id}: ${DIAL_STATUS_TEXT.specialist_dial_failed}`);
         }
       } catch (err) {
+        if (!isSameSession()) return;
         setAnnouncement("");
         handleActionError(err, `Failed to ${action} handoff.`, `Handoff ${id}: `);
       } finally {
@@ -479,9 +492,9 @@ export default function CommandCenterPage() {
           return others;
         });
       }
-      void refreshAll();
+      if (isSameSession()) void refreshAll();
     },
-    [handleActionError, refreshAll],
+    [handleActionError, refreshAll, trackSession],
   );
 
   const handleClaimHandoff = useCallback(
@@ -515,29 +528,34 @@ export default function CommandCenterPage() {
   );
 
   const handleRunEvalSuite = useCallback(async () => {
+    const isSameSession = trackSession();
     setActionError(null);
     setEvalRunning(true);
     setAnnouncement("Running evaluation suite.");
     try {
       const report = await api.runEvalSuite();
+      if (!isSameSession()) return;
       setAnnouncement(
         `Evaluation run ${report.run_id} finished: ${report.passed} of ${report.total} passed.`,
       );
       await refreshAll();
     } catch (err) {
+      if (!isSameSession()) return;
       setAnnouncement("Evaluation suite failed.");
       handleActionError(err, "Evaluation run failed.");
     } finally {
       setEvalRunning(false);
     }
-  }, [handleActionError, refreshAll]);
+  }, [handleActionError, refreshAll, trackSession]);
 
   const executeSetDrain = useCallback(
     async (nextDrain: boolean) => {
+      const isSameSession = trackSession();
       setActionError(null);
       setDrainBusy(true);
       try {
         const res = await api.setDrain(nextDrain);
+        if (!isSameSession()) return;
         outdatedRefreshRef.current = refreshSeqRef.current;
         setStatus((prev) => (prev ? { ...prev, draining: res.draining } : prev));
         setAnnouncement(
@@ -550,14 +568,15 @@ export default function CommandCenterPage() {
             : "Node resumed accepting calls.",
         );
       } catch (err) {
+        if (!isSameSession()) return;
         handleActionError(err, "Failed to toggle drain state.");
       } finally {
         setDrainBusy(false);
         setConfirmDrainOpen(false);
       }
-      void refreshAll();
+      if (isSameSession()) void refreshAll();
     },
-    [handleActionError, refreshAll],
+    [handleActionError, refreshAll, trackSession],
   );
 
   const requestToggleDrain = useCallback(() => {
@@ -583,7 +602,6 @@ export default function CommandCenterPage() {
 
   const handleSimulatorCallStarted = useCallback(
     (sid: string) => {
-      setSimulatedCallSid(sid);
       setSelectedCallSid(sid);
       void refreshAll();
     },
@@ -652,15 +670,6 @@ export default function CommandCenterPage() {
     ? calls.find((c) => c.call_sid === pendingHandoffSid) ??
       (selectedDetail?.call_sid === pendingHandoffSid ? selectedDetail : null)
     : null;
-  if (
-    [selectedDetail, ...calls].some(
-      (call) => call?.call_sid === simulatedCallSid && call.guardrail.identity_verified,
-    )
-  ) {
-    verifiedSimulatedSidRef.current = simulatedCallSid;
-  }
-  const simulatedCallerVerified =
-    simulatedCallSid !== null && verifiedSimulatedSidRef.current === simulatedCallSid;
   const loadError = error ?? catalogError;
   const isSwitchingCall = Boolean(
     selectedDetail && selectedCallSid && selectedDetail.call_sid !== selectedCallSid,
@@ -942,7 +951,6 @@ export default function CommandCenterPage() {
           >
             <CallSimulator
               onCallStarted={handleSimulatorCallStarted}
-              identityVerified={simulatedCallerVerified}
             />
           </main>
 

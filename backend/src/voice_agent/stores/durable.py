@@ -2,7 +2,8 @@ import asyncio
 import json
 import sqlite3
 import uuid
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -236,6 +237,7 @@ CREATE TABLE IF NOT EXISTS handoffs (
     status TEXT NOT NULL,
     claimed_by TEXT,
     dial_status TEXT,
+    dial_attempt INTEGER NOT NULL DEFAULT 0,
     packet_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -265,6 +267,10 @@ CREATE INDEX IF NOT EXISTS idx_memory_entries_phone ON memory_entries (caller_ph
 
 _SQLITE_SCHEMA = _build_schema("INTEGER PRIMARY KEY AUTOINCREMENT", "REAL")
 _POSTGRES_SCHEMA = _build_schema("BIGSERIAL PRIMARY KEY", "DOUBLE PRECISION")
+_ADDED_HANDOFF_COLUMNS = {
+    "dial_status": "TEXT",
+    "dial_attempt": "INTEGER NOT NULL DEFAULT 0",
+}
 
 
 def _utcnow_iso() -> str:
@@ -346,6 +352,7 @@ def _map_handoff(row: Any) -> dict[str, Any]:
         "status": row["status"],
         "claimed_by": row["claimed_by"],
         "dial_status": row["dial_status"],
+        "dial_attempt": row["dial_attempt"],
         "packet": json.loads(row["packet_json"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -517,9 +524,13 @@ class DurableStore(Protocol):
 
     async def get_handoff(self, handoff_id: str) -> dict[str, Any] | None: ...
 
-    async def reserve_handoff_dial(self, handoff_id: str) -> bool: ...
+    async def reserve_handoff_dial(self, handoff_id: str) -> int | None:
+        """Returns the number of the new attempt, or None if the specialist must not be called."""
+        ...
 
-    async def settle_handoff_dial(self, handoff_id: str, outcome: str) -> dict[str, Any] | None: ...
+    async def settle_handoff_dial(
+        self, handoff_id: str, attempt: int, outcome: str
+    ) -> dict[str, Any] | None: ...
 
     async def get_open_handoff(self, call_sid: str) -> dict[str, Any] | None: ...
 
@@ -539,6 +550,7 @@ class SQLiteDurableStore:
         self._db_path = db_path
         self._conn: aiosqlite.Connection | None = None
         self._conn_lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
 
     async def _get_conn(self) -> aiosqlite.Connection:
         if self._conn is not None:
@@ -552,108 +564,119 @@ class SQLiteDurableStore:
                 self._conn = conn
             return self._conn
 
-    async def init_schema(self, *, seed_demo: bool = True) -> None:
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        """One writer at a time: a commit saves everything pending on the shared connection."""
         conn = await self._get_conn()
-        await conn.executescript(_SQLITE_SCHEMA)
-        columns = await (await conn.execute("PRAGMA table_info(handoffs)")).fetchall()
-        if "dial_status" not in {column["name"] for column in columns}:
-            await conn.execute("ALTER TABLE handoffs ADD COLUMN dial_status TEXT")
-        if not seed_demo:
-            await conn.commit()
-            return
-        for cust in SEED_CUSTOMERS:
-            await conn.execute(
-                """
-                INSERT OR IGNORE INTO customers
-                (customer_id, phone, full_name, card_last4, card_status, pin, otp, risk_tier)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    cust["customer_id"],
-                    cust["phone"],
-                    cust["full_name"],
-                    cust["card_last4"],
-                    cust["card_status"],
-                    cust["pin"],
-                    cust["otp"],
-                    cust["risk_tier"],
-                ),
-            )
-        for tx in SEED_TRANSACTIONS:
-            await conn.execute(
-                """
-                INSERT OR IGNORE INTO transactions
-                (tx_id, customer_id, merchant, amount_usd, location, status, occurred_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    tx["tx_id"],
-                    tx["customer_id"],
-                    tx["merchant"],
-                    tx["amount_usd"],
-                    tx["location"],
-                    tx["status"],
-                    tx["occurred_at"],
-                ),
-            )
-        for mem in SEED_MEMORY:
-            await conn.execute(
-                """
-                INSERT OR IGNORE INTO memory_entries
-                (memory_id, customer_id, caller_phone, channel, summary, tags, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    mem["memory_id"],
-                    mem["customer_id"],
-                    mem["caller_phone"],
-                    mem["channel"],
-                    mem["summary"],
-                    mem["tags"],
-                    mem["created_at"],
-                ),
-            )
-        await conn.commit()
+        async with self._write_lock:
+            try:
+                yield conn
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
+
+    async def init_schema(self, *, seed_demo: bool = True) -> None:
+        async with self._transaction() as conn:
+            await conn.executescript(_SQLITE_SCHEMA)
+            columns = await (await conn.execute("PRAGMA table_info(handoffs)")).fetchall()
+            existing = {column["name"] for column in columns}
+            for name, sql_type in _ADDED_HANDOFF_COLUMNS.items():
+                if name not in existing:
+                    await conn.execute(f"ALTER TABLE handoffs ADD COLUMN {name} {sql_type}")
+            if not seed_demo:
+                return
+            for cust in SEED_CUSTOMERS:
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO customers
+                    (customer_id, phone, full_name, card_last4, card_status, pin, otp, risk_tier)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cust["customer_id"],
+                        cust["phone"],
+                        cust["full_name"],
+                        cust["card_last4"],
+                        cust["card_status"],
+                        cust["pin"],
+                        cust["otp"],
+                        cust["risk_tier"],
+                    ),
+                )
+            for tx in SEED_TRANSACTIONS:
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO transactions
+                    (tx_id, customer_id, merchant, amount_usd, location, status, occurred_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        tx["tx_id"],
+                        tx["customer_id"],
+                        tx["merchant"],
+                        tx["amount_usd"],
+                        tx["location"],
+                        tx["status"],
+                        tx["occurred_at"],
+                    ),
+                )
+            for mem in SEED_MEMORY:
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO memory_entries
+                    (memory_id, customer_id, caller_phone, channel, summary, tags, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mem["memory_id"],
+                        mem["customer_id"],
+                        mem["caller_phone"],
+                        mem["channel"],
+                        mem["summary"],
+                        mem["tags"],
+                        mem["created_at"],
+                    ),
+                )
 
     async def upsert_call(self, call: dict[str, Any]) -> None:
-        conn = await self._get_conn()
-        now = _utcnow_iso()
-        await conn.execute(
-            """
-            INSERT INTO calls (
-                call_sid, session_id, caller_phone, caller_masked, customer_id, customer_name,
-                stage, status, guardrail_json, avg_ttft_ms, last_ttft_ms, started_at, updated_at, ended_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(call_sid) DO UPDATE SET
-                stage = excluded.stage,
-                status = excluded.status,
-                customer_id = excluded.customer_id,
-                customer_name = excluded.customer_name,
-                guardrail_json = excluded.guardrail_json,
-                avg_ttft_ms = COALESCE(excluded.avg_ttft_ms, calls.avg_ttft_ms),
-                last_ttft_ms = COALESCE(excluded.last_ttft_ms, calls.last_ttft_ms),
-                updated_at = excluded.updated_at,
-                ended_at = excluded.ended_at
-            WHERE calls.status <> 'HANDOFF' OR excluded.status = 'HANDOFF'
-            """,
-            (
-                call["call_sid"],
-                call["session_id"],
-                call["caller_phone"],
-                call["caller_masked"],
-                call.get("customer_id"),
-                call.get("customer_name"),
-                call["stage"],
-                call["status"],
-                json.dumps(call["guardrail"]),
-                call.get("avg_ttft_ms"),
-                call.get("last_ttft_ms"),
-                call.get("started_at", now),
-                now,
-                call.get("ended_at"),
-            ),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            now = _utcnow_iso()
+            await conn.execute(
+                """
+                INSERT INTO calls (
+                    call_sid, session_id, caller_phone, caller_masked, customer_id, customer_name,
+                    stage, status, guardrail_json, avg_ttft_ms, last_ttft_ms, started_at, updated_at, ended_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(call_sid) DO UPDATE SET
+                    stage = excluded.stage,
+                    status = excluded.status,
+                    customer_id = excluded.customer_id,
+                    customer_name = excluded.customer_name,
+                    guardrail_json = excluded.guardrail_json,
+                    avg_ttft_ms = COALESCE(excluded.avg_ttft_ms, calls.avg_ttft_ms),
+                    last_ttft_ms = COALESCE(excluded.last_ttft_ms, calls.last_ttft_ms),
+                    updated_at = excluded.updated_at,
+                    ended_at = excluded.ended_at
+                WHERE calls.status <> 'HANDOFF' OR excluded.status = 'HANDOFF'
+                """,
+                (
+                    call["call_sid"],
+                    call["session_id"],
+                    call["caller_phone"],
+                    call["caller_masked"],
+                    call.get("customer_id"),
+                    call.get("customer_name"),
+                    call["stage"],
+                    call["status"],
+                    json.dumps(call["guardrail"]),
+                    call.get("avg_ttft_ms"),
+                    call.get("last_ttft_ms"),
+                    call.get("started_at", now),
+                    now,
+                    call.get("ended_at"),
+                ),
+            )
 
     async def append_turn(
         self,
@@ -667,42 +690,40 @@ class SQLiteDurableStore:
         latency: dict[str, Any] | None = None,
         tool_events: list[dict[str, Any]] | None = None,
     ) -> int:
-        conn = await self._get_conn()
-        cursor = await conn.execute(
-            """
-            INSERT INTO turns (
-                call_sid, turn_id, role, content, interrupted,
-                utterance_until_interrupt, latency_json, tool_events_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                call_sid,
-                turn_id,
-                role,
-                content,
-                1 if interrupted else 0,
-                utterance_until_interrupt,
-                json.dumps(latency) if latency is not None else None,
-                json.dumps(tool_events or []),
-                _utcnow_iso(),
-            ),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            cursor = await conn.execute(
+                """
+                INSERT INTO turns (
+                    call_sid, turn_id, role, content, interrupted,
+                    utterance_until_interrupt, latency_json, tool_events_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    call_sid,
+                    turn_id,
+                    role,
+                    content,
+                    1 if interrupted else 0,
+                    utterance_until_interrupt,
+                    json.dumps(latency) if latency is not None else None,
+                    json.dumps(tool_events or []),
+                    _utcnow_iso(),
+                ),
+            )
         return int(cursor.lastrowid or 0)
 
     async def truncate_assistant_turn(
         self, call_sid: str, turn_id: int, utterance_until_interrupt: str
     ) -> None:
-        conn = await self._get_conn()
-        await conn.execute(
-            """
-            UPDATE turns
-            SET content = ?, interrupted = 1, utterance_until_interrupt = ?
-            WHERE call_sid = ? AND turn_id = ? AND role = 'assistant'
-            """,
-            (utterance_until_interrupt, utterance_until_interrupt, call_sid, turn_id),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            await conn.execute(
+                """
+                UPDATE turns
+                SET content = ?, interrupted = 1, utterance_until_interrupt = ?
+                WHERE call_sid = ? AND turn_id = ? AND role = 'assistant'
+                """,
+                (utterance_until_interrupt, utterance_until_interrupt, call_sid, turn_id),
+            )
 
     async def append_audit_event(
         self,
@@ -712,24 +733,22 @@ class SQLiteDurableStore:
         summary: str,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        conn = await self._get_conn()
-        event = AuditEvent(call_sid, event_type, severity, summary, metadata or {})
-        await conn.execute(_SQLITE_INSERT_AUDIT, _audit_values(event))
-        await conn.commit()
+        async with self._transaction() as conn:
+            event = AuditEvent(call_sid, event_type, severity, summary, metadata or {})
+            await conn.execute(_SQLITE_INSERT_AUDIT, _audit_values(event))
 
     async def append_wire_frames(self, call_sid: str, frames: Sequence[WireFrame]) -> None:
-        conn = await self._get_conn()
-        await conn.executemany(
-            """
-            INSERT INTO wire_frames (call_sid, direction, frame_type, payload_json, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            [
-                (call_sid, f.direction, f.frame_type, json.dumps(f.payload), f.created_at)
-                for f in frames
-            ],
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            await conn.executemany(
+                """
+                INSERT INTO wire_frames (call_sid, direction, frame_type, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                [
+                    (call_sid, f.direction, f.frame_type, json.dumps(f.payload), f.created_at)
+                    for f in frames
+                ],
+            )
 
     async def list_calls(
         self, status_filter: str | None = None, limit: int | None = None
@@ -747,18 +766,17 @@ class SQLiteDurableStore:
     async def close_live_call(
         self, status: str, audit: AuditEvent, *, unchanged_since: str | None = None
     ) -> bool:
-        conn = await self._get_conn()
-        cursor = await conn.execute(
-            """
-            UPDATE calls SET status = ?, stage = ?, ended_at = updated_at
-            WHERE call_sid = ? AND status = 'LIVE' AND updated_at = COALESCE(?, updated_at)
-            """,
-            (status, _STAGE_FOR_ENDED_STATUS[status], audit.call_sid, unchanged_since),
-        )
-        closed = cursor.rowcount > 0
-        if closed:
-            await conn.execute(_SQLITE_INSERT_AUDIT, _audit_values(audit))
-        await conn.commit()
+        async with self._transaction() as conn:
+            cursor = await conn.execute(
+                """
+                UPDATE calls SET status = ?, stage = ?, ended_at = updated_at
+                WHERE call_sid = ? AND status = 'LIVE' AND updated_at = COALESCE(?, updated_at)
+                """,
+                (status, _STAGE_FOR_ENDED_STATUS[status], audit.call_sid, unchanged_since),
+            )
+            closed = cursor.rowcount > 0
+            if closed:
+                await conn.execute(_SQLITE_INSERT_AUDIT, _audit_values(audit))
         return closed
 
     async def ping(self) -> None:
@@ -830,35 +848,34 @@ class SQLiteDurableStore:
         return [dict(r) for r in rows]
 
     async def freeze_card(self, customer_id: str) -> dict[str, Any] | None:
-        conn = await self._get_conn()
-        existing = await (
+        async with self._transaction() as conn:
+            existing = await (
+                await conn.execute(
+                    "SELECT customer_id, full_name, card_last4, card_status FROM customers WHERE customer_id = ?",
+                    (customer_id,),
+                )
+            ).fetchone()
+            if existing is None:
+                return None
+            if existing["card_status"] == "FROZEN":
+                result = dict(existing)
+                result["already_frozen"] = True
+                return result
             await conn.execute(
-                "SELECT customer_id, full_name, card_last4, card_status FROM customers WHERE customer_id = ?",
+                "UPDATE customers SET card_status = 'FROZEN' WHERE customer_id = ?",
                 (customer_id,),
             )
-        ).fetchone()
-        if existing is None:
-            return None
-        if existing["card_status"] == "FROZEN":
-            result = dict(existing)
-            result["already_frozen"] = True
+            row = await (
+                await conn.execute(
+                    "SELECT customer_id, full_name, card_last4, card_status FROM customers WHERE customer_id = ?",
+                    (customer_id,),
+                )
+            ).fetchone()
+            if row is None:
+                return None
+            result = dict(row)
+            result["already_frozen"] = False
             return result
-        await conn.execute(
-            "UPDATE customers SET card_status = 'FROZEN' WHERE customer_id = ?",
-            (customer_id,),
-        )
-        await conn.commit()
-        row = await (
-            await conn.execute(
-                "SELECT customer_id, full_name, card_last4, card_status FROM customers WHERE customer_id = ?",
-                (customer_id,),
-            )
-        ).fetchone()
-        if row is None:
-            return None
-        result = dict(row)
-        result["already_frozen"] = False
-        return result
 
     async def create_dispute(
         self,
@@ -869,41 +886,10 @@ class SQLiteDurableStore:
         tx_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        conn = await self._get_conn()
-        dispute = _new_dispute_record(
-            call_sid, customer_id, merchant, amount_usd, tx_id, idempotency_key
-        )
-        existing = await (
-            await conn.execute(
-                "SELECT * FROM disputes WHERE idempotency_key = ?",
-                (dispute["idempotency_key"],),
+        async with self._transaction() as conn:
+            dispute = _new_dispute_record(
+                call_sid, customer_id, merchant, amount_usd, tx_id, idempotency_key
             )
-        ).fetchone()
-        if existing is not None:
-            replay = dict(existing)
-            replay["idempotent_replay"] = True
-            return replay
-        try:
-            await conn.execute(
-                """
-                INSERT INTO disputes
-                (dispute_id, call_sid, customer_id, tx_id, merchant, amount_usd, status, idempotency_key, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    dispute["dispute_id"],
-                    dispute["call_sid"],
-                    dispute["customer_id"],
-                    dispute["tx_id"],
-                    dispute["merchant"],
-                    dispute["amount_usd"],
-                    dispute["status"],
-                    dispute["idempotency_key"],
-                    dispute["created_at"],
-                ),
-            )
-            await conn.commit()
-        except sqlite3.IntegrityError:
             existing = await (
                 await conn.execute(
                     "SELECT * FROM disputes WHERE idempotency_key = ?",
@@ -914,9 +900,39 @@ class SQLiteDurableStore:
                 replay = dict(existing)
                 replay["idempotent_replay"] = True
                 return replay
-            raise
-        dispute["idempotent_replay"] = False
-        return dispute
+            try:
+                await conn.execute(
+                    """
+                    INSERT INTO disputes
+                    (dispute_id, call_sid, customer_id, tx_id, merchant, amount_usd, status, idempotency_key, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        dispute["dispute_id"],
+                        dispute["call_sid"],
+                        dispute["customer_id"],
+                        dispute["tx_id"],
+                        dispute["merchant"],
+                        dispute["amount_usd"],
+                        dispute["status"],
+                        dispute["idempotency_key"],
+                        dispute["created_at"],
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                existing = await (
+                    await conn.execute(
+                        "SELECT * FROM disputes WHERE idempotency_key = ?",
+                        (dispute["idempotency_key"],),
+                    )
+                ).fetchone()
+                if existing is not None:
+                    replay = dict(existing)
+                    replay["idempotent_replay"] = True
+                    return replay
+                raise
+            dispute["idempotent_replay"] = False
+            return dispute
 
     async def list_memory(self, caller_phone: str) -> list[dict[str, Any]]:
         conn = await self._get_conn()
@@ -937,27 +953,26 @@ class SQLiteDurableStore:
         channel: str = "voice",
         tags: list[str] | None = None,
     ) -> dict[str, Any]:
-        conn = await self._get_conn()
-        memory_id = f"mem_{uuid.uuid4().hex[:10]}"
-        created_at = _utcnow_iso()
-        tag_list = tags or []
-        await conn.execute(
-            """
-            INSERT INTO memory_entries
-            (memory_id, customer_id, caller_phone, channel, summary, tags, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                memory_id,
-                customer_id,
-                caller_phone,
-                channel,
-                summary,
-                json.dumps(tag_list),
-                created_at,
-            ),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            memory_id = f"mem_{uuid.uuid4().hex[:10]}"
+            created_at = _utcnow_iso()
+            tag_list = tags or []
+            await conn.execute(
+                """
+                INSERT INTO memory_entries
+                (memory_id, customer_id, caller_phone, channel, summary, tags, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    memory_id,
+                    customer_id,
+                    caller_phone,
+                    channel,
+                    summary,
+                    json.dumps(tag_list),
+                    created_at,
+                ),
+            )
         return {
             "memory_id": memory_id,
             "customer_id": customer_id,
@@ -969,61 +984,59 @@ class SQLiteDurableStore:
         }
 
     async def save_handoff(self, handoff: dict[str, Any]) -> None:
-        conn = await self._get_conn()
-        now = _utcnow_iso()
-        await conn.execute(
-            """
-            INSERT INTO handoffs (
-                handoff_id, call_sid, reason_code, urgency, status, claimed_by,
-                packet_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(handoff_id) DO UPDATE SET
-                status = excluded.status,
-                claimed_by = excluded.claimed_by,
-                packet_json = excluded.packet_json,
-                updated_at = excluded.updated_at
-            """,
-            (
-                handoff["handoff_id"],
-                handoff["call_sid"],
-                handoff["reason_code"],
-                handoff["urgency"],
-                handoff["status"],
-                handoff.get("claimed_by"),
-                json.dumps(handoff["packet"]),
-                handoff.get("created_at", now),
-                now,
-            ),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            now = _utcnow_iso()
+            await conn.execute(
+                """
+                INSERT INTO handoffs (
+                    handoff_id, call_sid, reason_code, urgency, status, claimed_by,
+                    packet_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(handoff_id) DO UPDATE SET
+                    status = excluded.status,
+                    claimed_by = excluded.claimed_by,
+                    packet_json = excluded.packet_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    handoff["handoff_id"],
+                    handoff["call_sid"],
+                    handoff["reason_code"],
+                    handoff["urgency"],
+                    handoff["status"],
+                    handoff.get("claimed_by"),
+                    json.dumps(handoff["packet"]),
+                    handoff.get("created_at", now),
+                    now,
+                ),
+            )
 
     async def save_handoff_if_absent(self, handoff: dict[str, Any], audit: AuditEvent) -> bool:
-        conn = await self._get_conn()
-        now = _utcnow_iso()
-        cursor = await conn.execute(
-            """
-            INSERT INTO handoffs (
-                handoff_id, call_sid, reason_code, urgency, status, claimed_by,
-                packet_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(handoff_id) DO NOTHING
-            """,
-            (
-                handoff["handoff_id"],
-                handoff["call_sid"],
-                handoff["reason_code"],
-                handoff["urgency"],
-                handoff["status"],
-                handoff.get("claimed_by"),
-                json.dumps(handoff["packet"]),
-                handoff.get("created_at", now),
-                now,
-            ),
-        )
-        inserted = cursor.rowcount > 0
-        if inserted:
-            await conn.execute(_SQLITE_INSERT_AUDIT, _audit_values(audit))
-        await conn.commit()
+        async with self._transaction() as conn:
+            now = _utcnow_iso()
+            cursor = await conn.execute(
+                """
+                INSERT INTO handoffs (
+                    handoff_id, call_sid, reason_code, urgency, status, claimed_by,
+                    packet_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(handoff_id) DO NOTHING
+                """,
+                (
+                    handoff["handoff_id"],
+                    handoff["call_sid"],
+                    handoff["reason_code"],
+                    handoff["urgency"],
+                    handoff["status"],
+                    handoff.get("claimed_by"),
+                    json.dumps(handoff["packet"]),
+                    handoff.get("created_at", now),
+                    now,
+                ),
+            )
+            inserted = cursor.rowcount > 0
+            if inserted:
+                await conn.execute(_SQLITE_INSERT_AUDIT, _audit_values(audit))
         return inserted
 
     async def update_handoff_status(
@@ -1034,24 +1047,23 @@ class SQLiteDurableStore:
         *,
         allowed_from_statuses: tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None:
-        conn = await self._get_conn()
-        now = _utcnow_iso()
-        where_clause = "WHERE handoff_id = ?"
-        params: list[Any] = [status]
-        set_clause = "status = ?, updated_at = ?"
-        if claimed_by is not None:
-            set_clause = "status = ?, claimed_by = ?, updated_at = ?"
-            params.append(claimed_by)
-        params.append(now)
-        params.append(handoff_id)
-        if allowed_from_statuses:
-            placeholders = ", ".join("?" for _ in allowed_from_statuses)
-            where_clause += f" AND status IN ({placeholders})"
-            params.extend(allowed_from_statuses)
-        cursor = await conn.execute(
-            f"UPDATE handoffs SET {set_clause} {where_clause}", tuple(params)
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            now = _utcnow_iso()
+            where_clause = "WHERE handoff_id = ?"
+            params: list[Any] = [status]
+            set_clause = "status = ?, updated_at = ?"
+            if claimed_by is not None:
+                set_clause = "status = ?, claimed_by = ?, updated_at = ?"
+                params.append(claimed_by)
+            params.append(now)
+            params.append(handoff_id)
+            if allowed_from_statuses:
+                placeholders = ", ".join("?" for _ in allowed_from_statuses)
+                where_clause += f" AND status IN ({placeholders})"
+                params.extend(allowed_from_statuses)
+            cursor = await conn.execute(
+                f"UPDATE handoffs SET {set_clause} {where_clause}", tuple(params)
+            )
         if cursor.rowcount == 0:
             return None
         row = await (
@@ -1059,37 +1071,39 @@ class SQLiteDurableStore:
         ).fetchone()
         return _map_handoff(row) if row is not None else None
 
-    async def reserve_handoff_dial(self, handoff_id: str) -> bool:
-        conn = await self._get_conn()
-        cursor = await conn.execute(
-            """
-            UPDATE handoffs SET dial_status = ?, updated_at = ?
-            WHERE handoff_id = ? AND status = 'CLAIMED' AND (
-                dial_status IS NULL OR dial_status NOT IN (?, ?)
-                OR (dial_status = ? AND updated_at < ?)
+    async def reserve_handoff_dial(self, handoff_id: str) -> int | None:
+        async with self._transaction() as conn:
+            cursor = await conn.execute(
+                """
+                UPDATE handoffs SET dial_status = ?, dial_attempt = dial_attempt + 1, updated_at = ?
+                WHERE handoff_id = ? AND status = 'CLAIMED' AND (
+                    dial_status IS NULL OR dial_status NOT IN (?, ?)
+                    OR (dial_status = ? AND updated_at < ?)
+                )
+                RETURNING dial_attempt
+                """,
+                (
+                    DIAL_RESERVED,
+                    _utcnow_iso(),
+                    handoff_id,
+                    DIAL_RESERVED,
+                    DIALING,
+                    DIAL_RESERVED,
+                    dial_reservation_cutoff(),
+                ),
             )
-            """,
-            (
-                DIAL_RESERVED,
-                _utcnow_iso(),
-                handoff_id,
-                DIAL_RESERVED,
-                DIALING,
-                DIAL_RESERVED,
-                dial_reservation_cutoff(),
-            ),
-        )
-        await conn.commit()
-        return cursor.rowcount > 0
+            row = await cursor.fetchone()
+        return int(row["dial_attempt"]) if row is not None else None
 
-    async def settle_handoff_dial(self, handoff_id: str, outcome: str) -> dict[str, Any] | None:
-        conn = await self._get_conn()
-        cursor = await conn.execute(
-            "UPDATE handoffs SET dial_status = ?, updated_at = ? "
-            "WHERE handoff_id = ? AND dial_status IN (?, ?)",
-            (outcome, _utcnow_iso(), handoff_id, DIAL_RESERVED, DIALING),
-        )
-        await conn.commit()
+    async def settle_handoff_dial(
+        self, handoff_id: str, attempt: int, outcome: str
+    ) -> dict[str, Any] | None:
+        async with self._transaction() as conn:
+            cursor = await conn.execute(
+                "UPDATE handoffs SET dial_status = ?, updated_at = ? "
+                "WHERE handoff_id = ? AND dial_attempt = ? AND dial_status IN (?, ?)",
+                (outcome, _utcnow_iso(), handoff_id, attempt, DIAL_RESERVED, DIALING),
+            )
         return await self.get_handoff(handoff_id) if cursor.rowcount else None
 
     async def get_handoff(self, handoff_id: str) -> dict[str, Any] | None:
@@ -1120,25 +1134,24 @@ class SQLiteDurableStore:
         return [_map_handoff(r) for r in rows]
 
     async def save_eval_run(self, eval_run: dict[str, Any]) -> None:
-        conn = await self._get_conn()
-        await conn.execute(
-            """
-            INSERT INTO eval_runs (
-                run_id, passed, total, pass_rate, p50_ttft_ms, p95_ttft_ms, results_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                eval_run["run_id"],
-                eval_run["passed"],
-                eval_run["total"],
-                eval_run["pass_rate"],
-                eval_run.get("p50_ttft_ms"),
-                eval_run.get("p95_ttft_ms"),
-                json.dumps(eval_run["results"]),
-                eval_run["created_at"],
-            ),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO eval_runs (
+                    run_id, passed, total, pass_rate, p50_ttft_ms, p95_ttft_ms, results_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eval_run["run_id"],
+                    eval_run["passed"],
+                    eval_run["total"],
+                    eval_run["pass_rate"],
+                    eval_run.get("p50_ttft_ms"),
+                    eval_run.get("p95_ttft_ms"),
+                    json.dumps(eval_run["results"]),
+                    eval_run["created_at"],
+                ),
+            )
 
     async def list_eval_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         conn = await self._get_conn()
@@ -1192,11 +1205,14 @@ class PostgresDurableStore:
                 timeout=_POSTGRES_SCHEMA_TIMEOUT_SECONDS,
             )
             await conn.execute(_POSTGRES_SCHEMA, timeout=_POSTGRES_SCHEMA_TIMEOUT_SECONDS)
-            if not await conn.fetchval(
-                "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
-                "AND table_name = 'handoffs' AND column_name = 'dial_status'"
-            ):
-                await conn.execute("ALTER TABLE handoffs ADD COLUMN dial_status TEXT")
+            columns = await conn.fetch(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = 'handoffs'"
+            )
+            existing = {column["column_name"] for column in columns}
+            for name, sql_type in _ADDED_HANDOFF_COLUMNS.items():
+                if name not in existing:
+                    await conn.execute(f"ALTER TABLE handoffs ADD COLUMN {name} {sql_type}")
             if not seed_demo:
                 return
             for cust in SEED_CUSTOMERS:
@@ -1695,17 +1711,17 @@ class PostgresDurableStore:
             row = await conn.fetchrow("SELECT * FROM handoffs WHERE handoff_id = $1", handoff_id)
         return _map_handoff(row) if row is not None else None
 
-    async def reserve_handoff_dial(self, handoff_id: str) -> bool:
+    async def reserve_handoff_dial(self, handoff_id: str) -> int | None:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
-            reserved = await conn.fetchval(
+            attempt: int | None = await conn.fetchval(
                 """
-                UPDATE handoffs SET dial_status = $1, updated_at = $2
+                UPDATE handoffs SET dial_status = $1, dial_attempt = dial_attempt + 1, updated_at = $2
                 WHERE handoff_id = $3 AND status = 'CLAIMED' AND (
                     dial_status IS NULL OR dial_status NOT IN ($1, $4)
                     OR (dial_status = $1 AND updated_at < $5)
                 )
-                RETURNING handoff_id
+                RETURNING dial_attempt
                 """,
                 DIAL_RESERVED,
                 _utcnow_iso(),
@@ -1713,17 +1729,20 @@ class PostgresDurableStore:
                 DIALING,
                 dial_reservation_cutoff(),
             )
-        return reserved is not None
+        return attempt
 
-    async def settle_handoff_dial(self, handoff_id: str, outcome: str) -> dict[str, Any] | None:
+    async def settle_handoff_dial(
+        self, handoff_id: str, attempt: int, outcome: str
+    ) -> dict[str, Any] | None:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 "UPDATE handoffs SET dial_status = $1, updated_at = $2 "
-                "WHERE handoff_id = $3 AND dial_status IN ($4, $5) RETURNING *",
+                "WHERE handoff_id = $3 AND dial_attempt = $4 AND dial_status IN ($5, $6) RETURNING *",
                 outcome,
                 _utcnow_iso(),
                 handoff_id,
+                attempt,
                 DIAL_RESERVED,
                 DIALING,
             )

@@ -1824,17 +1824,18 @@ describe("Operator console never shows wrong or stale state", () => {
     expect(screen.getByRole("log")).toHaveTextContent("Welcome back.");
   });
 
-  it("drops the rest of a reply that a PIN keypress cancelled, but shows the answer to the PIN", async () => {
+  it("marks a reply as interrupted when the answer to a PIN replaces it", async () => {
     const { receive } = stubRelaySocket();
     await startSimulatedCall();
     quickPrompt(/Send prompt: Check my/);
     receive({ type: "text", token: "First, enter ", last: false });
     fireEvent.click(screen.getByRole("button", { name: "DTMF 4" }));
     receive({ type: "text", token: "your PIN ", last: false });
-    expect(screen.getByRole("log")).toHaveTextContent("Interrupted");
-    expect(screen.getByRole("log")).not.toHaveTextContent(/streaming|your PIN/i);
     receive({ type: "text", token: "Thank you, Maya.", last: true });
-    expect(screen.getByRole("log")).toHaveTextContent("Thank you, Maya.");
+    expect(screen.getByText("Thank you, Maya.")).toBeInTheDocument();
+    expect(screen.getByText("First, enter your PIN")).toBeInTheDocument();
+    expect(screen.getByRole("log")).toHaveTextContent("Interrupted");
+    expect(screen.getByRole("log")).not.toHaveTextContent(/streaming/i);
   });
 
   it("keeps one reply bubble when a relay event lands in the middle of it", async () => {
@@ -1852,27 +1853,31 @@ describe("Operator console never shows wrong or stale state", () => {
     expect(screen.getByRole("log")).not.toHaveTextContent(/streaming/i);
   });
 
-  it("keeps a reply streaming when a verified caller presses a key the server ignores", async () => {
-    stubConsole((url) =>
-      url.startsWith("/api/ops/calls/CA_SIM_")
-        ? json({ ...MOCK_CALL, call_sid: url.split("/").at(-1) })
-        : undefined,
-    );
+  it("shows the whole reply when the server ignores a key, whatever the console knows about the caller", async () => {
     const { receive } = stubRelaySocket();
-    await openConsole(/call simulator/i);
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^start call$/i }));
-    });
-    await act(async () => {
-      receive({ type: "text", token: "Hello Maya.", last: true });
-    });
+    await startSimulatedCall();
     quickPrompt(/Send prompt: Check my/);
     receive({ type: "text", token: "You have ", last: false });
     fireEvent.click(screen.getByRole("button", { name: "DTMF 4" }));
     expect(screen.getByRole("log")).toHaveTextContent("[DTMF •]");
-    expect(screen.getByRole("log")).not.toHaveTextContent("Interrupted");
-    receive({ type: "text", token: "two charges.", last: true });
-    expect(screen.getByText("You have two charges.")).toBeInTheDocument();
+    receive({ type: "text", token: "two charges, ", last: false });
+    receive({ type: "text", token: "both declined.", last: false });
+    receive({ type: "text", token: "", last: true });
+    expect(screen.getByText("You have two charges, both declined.")).toBeInTheDocument();
+    expect(screen.getByRole("log")).not.toHaveTextContent(/interrupted|streaming/i);
+  });
+
+  it("shows the answer to a PIN entered after an interruption", async () => {
+    const { receive } = stubRelaySocket();
+    await startSimulatedCall();
+    quickPrompt(/Send prompt: Check my/);
+    receive({ type: "text", token: "First, enter ", last: false });
+    fireEvent.click(interruptButton());
+    fireEvent.click(screen.getByRole("button", { name: "DTMF 4" }));
+    receive({ type: "text", token: "your PIN ", last: false });
+    receive({ type: "text", token: "Thank you, Maya.", last: true });
+    expect(screen.getByText("Thank you, Maya.")).toBeInTheDocument();
+    expect(screen.getByRole("log")).not.toHaveTextContent("your PIN");
   });
 
   it("releases the microphone when the relay ends the call", async () => {
@@ -2194,12 +2199,16 @@ describe("Operator console never shows wrong or stale state", () => {
   it("offers to ring again when a restart cut off the specialist call", async () => {
     vi.useFakeTimers();
     try {
-      let handoff: HandoffRecord = { ...CLAIMED_HANDOFF, dial_status: "specialist_dialing" };
-      stubConsole((url) => (url === "/api/ops/handoffs" ? json({ handoffs: [handoff] }) : undefined));
+      const reads = [
+        json({ handoffs: [{ ...CLAIMED_HANDOFF, dial_status: "specialist_dialing" }] }),
+        json({ detail: "db down" }, 503),
+      ];
+      stubConsole((url) =>
+        url === "/api/ops/handoffs" ? (reads.shift() ?? json({ handoffs: [CLAIMED_HANDOFF] })) : undefined,
+      );
       await openConsole(/handoff queue/i);
       expect(screen.getByRole("status")).toHaveTextContent("The specialist phone has been called.");
-      handoff = CLAIMED_HANDOFF;
-      await act(() => vi.advanceTimersByTimeAsync(32_000));
+      await act(() => vi.advanceTimersByTimeAsync(63_000));
       expect(screen.getByRole("button", { name: "Call specialist again" })).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
@@ -2245,35 +2254,61 @@ describe("Operator console never shows wrong or stale state", () => {
     expect(screen.getByRole("button", { name: /draining/i })).toBeInTheDocument();
   });
 
-  it("shows the whole reply to a verified caller whose call the roster filter hides", async () => {
-    stubConsole((url) => {
-      const simulated = url.match(/^\/api\/ops\/calls\/(CA_SIM_\w+)$/)?.[1];
-      if (simulated) return json({ ...MOCK_CALL, call_sid: simulated });
-      const unverified = { ...SECOND_CALL, guardrail: { ...MOCK_CALL.guardrail, identity_verified: false } };
-      if (url.startsWith("/api/ops/calls/")) return json(unverified);
-      if (url === "/api/ops/calls?status_filter=CLOSED") return json({ calls: [{ ...unverified, status: "CLOSED" }] });
-      return undefined;
-    });
-    const { receive } = stubRelaySocket();
-    await openConsole(/call simulator/i);
+  it("keeps the catalog on screen when an earlier attempt to load it fails late", async () => {
+    const slow = deferred<Response>();
+    const reads = [json({ detail: "db down" }, 503), slow.promise];
+    stubConsole((url) => (url === "/api/ops/evals/scenarios" ? reads.shift() : undefined));
+    await openConsole(/eval lab/i);
+    const retry = within(screen.getByRole("alert")).getByRole("button", { name: /retry/i });
+    fireEvent.click(retry);
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^start call$/i }));
+      fireEvent.click(retry);
     });
-    await act(async () => receive({ type: "text", token: "Hello Maya.", last: true }));
-    fireEvent.click(screen.getAllByRole("button", { name: /live operations/i })[0]);
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Closed" }));
-    });
-    await act(async () => {
-      fireEvent.click(screen.getByText("David Chen").closest("button")!);
-    });
-    fireEvent.click(screen.getAllByRole("button", { name: /call simulator/i })[0]);
-    quickPrompt(/Send prompt: Check my/);
-    receive({ type: "text", token: "You have ", last: false });
-    fireEvent.click(screen.getByRole("button", { name: "DTMF 4" }));
-    receive({ type: "text", token: "two charges, ", last: false });
-    receive({ type: "text", token: "both declined.", last: true });
-    expect(screen.getByRole("log")).toHaveTextContent("You have two charges, both declined.");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await act(async () => slow.resolve(json({ detail: "db down" }, 503)));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("does not let a request from an expired session affect the operator who signs in next", async () => {
+    vi.useFakeTimers();
+    try {
+      const claim = deferred<Response>();
+      let handoffReads = 0;
+      stubConsole((url) => {
+        if (url === "/api/ops-auth") return json({ authenticated: true, auth_required: true });
+        if (url.endsWith("/claim")) return claim.promise;
+        if (url.endsWith("/resolve")) return json({ detail: "expired" }, 401);
+        if (url !== "/api/ops/handoffs") return undefined;
+        handoffReads += 1;
+        return json({
+          handoffs: [
+            MOCK_HANDOFF,
+            { ...MOCK_HANDOFF, handoff_id: "HO-OTHER" },
+            { ...CLAIMED_HANDOFF, handoff_id: "HO-DIAL", dial_status: "specialist_dialing" },
+          ],
+        });
+      });
+      await openConsole(/handoff queue/i);
+      fireEvent.change(screen.getByLabelText("Supervisor name"), { target: { value: "Sam Okoro" } });
+      fireEvent.click(screen.getByRole("button", { name: /claim handoff/i }));
+      fireEvent.click(screen.getByRole("button", { name: /HO-OTHER/ }));
+      const readsBefore = handoffReads;
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /resolve escalation/i }));
+      });
+      await act(() => vi.advanceTimersByTimeAsync(40_000));
+      expect(handoffReads).toBe(readsBefore);
+
+      fireEvent.change(screen.getByLabelText(/operator/i), { target: { value: "next-operator-key" } });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
+      });
+      await act(async () => claim.resolve(json({ detail: "expired" }, 401)));
+      expect(screen.queryByRole("button", { name: /sign in/i })).not.toBeInTheDocument();
+      expect(screen.getByLabelText("Supervisor name")).toHaveValue("Jordan Hayes");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps a claim on screen when a queue read that started before it answers late", async () => {

@@ -22,7 +22,7 @@ from structlog.typing import EventDict, Processor, WrappedLogger
 
 from voice_agent.api.routes import router as api_router
 from voice_agent.config import Settings
-from voice_agent.dial_status import DIAL_FAILED, UNANSWERED_CALL_STATUSES
+from voice_agent.dial_status import DIAL_FAILED, DIALING, UNANSWERED_CALL_STATUSES
 from voice_agent.handoff.manager import HandoffManager, conference_room
 from voice_agent.llm.provider import create_llm_provider
 from voice_agent.memory.conversation_memory import create_memory_client
@@ -358,16 +358,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             media_type="application/xml",
         )
 
-    @app.post("/webhooks/specialist-status/{handoff_id}")
-    async def specialist_status_webhook(handoff_id: str, request: Request) -> Response:
-        """Twilio posts here once the call to the specialist is over."""
+    @app.post("/webhooks/specialist-status/{handoff_id}/{attempt}")
+    async def specialist_status_webhook(
+        handoff_id: str, attempt: int, request: Request
+    ) -> Response:
+        """Twilio posts here when it starts the call to the specialist and when the call is over."""
         await verify_twilio_request(request, request.app.state.settings)
-        if _form_text(await request.form(), "CallStatus") in UNANSWERED_CALL_STATUSES:
-            handoff = await app.state.durable.settle_handoff_dial(handoff_id, DIAL_FAILED)
-            if handoff is not None:
-                await app.state.ops_bus.publish(
-                    "handoff_updated", {**handoff, "conference_room": conference_room(handoff_id)}
-                )
+        unanswered = _form_text(await request.form(), "CallStatus") in UNANSWERED_CALL_STATUSES
+        handoff = await app.state.durable.settle_handoff_dial(
+            handoff_id, attempt, DIAL_FAILED if unanswered else DIALING
+        )
+        if handoff is not None:
+            await app.state.ops_bus.publish(
+                "handoff_updated", {**handoff, "conference_room": conference_room(handoff_id)}
+            )
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     @app.websocket("/ws/ops")

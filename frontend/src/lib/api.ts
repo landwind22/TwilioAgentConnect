@@ -264,7 +264,7 @@ const INTERRUPTED: Partial<SimulatorMessage> = { streaming: false, interrupted: 
 
 export function useRelaySimulator(
   onCallStarted?: (callSid: string) => void,
-  options?: { onAssistantClause?: (clause: string) => void; identityVerified?: boolean },
+  options?: { onAssistantClause?: (clause: string) => void; onReplyCutOff?: () => void },
 ) {
   const socketRef = useRef<WebSocket | null>(null);
   const [connected, setConnected] = useState(false);
@@ -277,12 +277,11 @@ export function useRelaySimulator(
   const assistantTextRef = useRef("");
   const spokenBufferRef = useRef("");
   const canInterruptRef = useRef(false);
-  // The server never ends a cancelled reply with last:true. It answers a PIN in one last:true frame.
-  const cancelledTextRef = useRef<"none" | "unfinished" | "all">("none");
-  const identityVerifiedRef = useRef(false);
-  identityVerifiedRef.current = options?.identityVerified ?? false;
+  const interruptedRef = useRef(false);
   const onAssistantClauseRef = useRef(options?.onAssistantClause);
   onAssistantClauseRef.current = options?.onAssistantClause;
+  const onReplyCutOffRef = useRef(options?.onReplyCutOff);
+  onReplyCutOffRef.current = options?.onReplyCutOff;
 
   const updateCanInterrupt = useCallback((value: boolean) => {
     canInterruptRef.current = value;
@@ -330,7 +329,7 @@ export function useRelaySimulator(
       setMessages([]);
       setFrames([]);
       setHandoffData(null);
-      cancelledTextRef.current = "none";
+      interruptedRef.current = false;
       let started = false;
 
       const sid = `CA_SIM_${Math.random().toString(16).slice(2, 10).toUpperCase()}`;
@@ -390,8 +389,15 @@ export function useRelaySimulator(
         if (type === "text") {
           const token = String(payload.token ?? "");
           const last = Boolean(payload.last);
-          const cancelled = cancelledTextRef.current;
-          if (cancelled === "all" || (cancelled === "unfinished" && !last)) return;
+          // A streamed reply ends with an empty last:true frame. A PIN answer is one last:true frame
+          // with text, and it replaces a reply that the keys cut off.
+          const wholeAnswer = last && token !== "";
+          if (interruptedRef.current && !wholeAnswer) return;
+          interruptedRef.current = false;
+          if (wholeAnswer && assistantTextRef.current) {
+            stopReply(INTERRUPTED);
+            onReplyCutOffRef.current?.();
+          }
           if (token) {
             assistantTextRef.current += token;
             spokenBufferRef.current += token;
@@ -471,7 +477,7 @@ export function useRelaySimulator(
     (text: string, lang = "en-US") => {
       const trimmed = text.trim();
       if (!trimmed || !socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
-      cancelledTextRef.current = "none";
+      interruptedRef.current = false;
       stopReply(INTERRUPTED);
       const payload = { type: "prompt", voicePrompt: trimmed, lang, last: true };
       socketRef.current.send(JSON.stringify(payload));
@@ -506,11 +512,6 @@ export function useRelaySimulator(
   const sendDtmf = useCallback(
     (digit: string) => {
       if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
-      // The server ignores keys once the caller is verified.
-      if (!identityVerifiedRef.current) {
-        cancelledTextRef.current = "unfinished";
-        stopReply(INTERRUPTED);
-      }
       const payload = { type: "dtmf", digit };
       socketRef.current.send(JSON.stringify(payload));
       const shownDigit = /\d/.test(digit) ? "•" : digit;
@@ -519,7 +520,7 @@ export function useRelaySimulator(
         appendMessage(prev, { role: "user", title: "Caller", text: `[DTMF ${shownDigit}]` }),
       );
     },
-    [pushFrame, stopReply],
+    [pushFrame],
   );
 
   const sendInterrupt = useCallback(
@@ -542,7 +543,7 @@ export function useRelaySimulator(
       };
       socketRef.current.send(JSON.stringify(payload));
       pushFrame("outbound", "interrupt", payload);
-      cancelledTextRef.current = "all";
+      interruptedRef.current = true;
       stopReply(INTERRUPTED);
       setMessages((prev) => {
         const replyIndex = prev.map((message) => message.role).lastIndexOf("assistant");

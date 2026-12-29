@@ -2,10 +2,25 @@ import httpx
 import structlog
 
 from voice_agent.config import Settings
-from voice_agent.dial_status import DIAL_FAILED, DIALING, DIALS_ON_CLAIM, MANUAL_JOIN
+from voice_agent.dial_status import (
+    DIAL_FAILED,
+    DIAL_RESERVED,
+    DIALING,
+    DIALS_ON_CLAIM,
+    MANUAL_JOIN,
+)
 from voice_agent.handoff.manager import conference_room
 
 logger = structlog.get_logger(__name__)
+
+# Twilio may have placed the call although its answer never arrived.
+_OUTCOME_UNKNOWN = (
+    httpx.ReadTimeout,
+    httpx.WriteTimeout,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.RemoteProtocolError,
+)
 
 
 class SpecialistDialer:
@@ -19,7 +34,8 @@ class SpecialistDialer:
             return DIALS_ON_CLAIM
         return MANUAL_JOIN
 
-    async def dial(self, handoff_id: str) -> str:
+    async def dial(self, handoff_id: str, attempt: int) -> str:
+        """Returns DIAL_RESERVED when only Twilio's status callback can tell if the call exists."""
         if self.status == MANUAL_JOIN:
             return MANUAL_JOIN
         cfg = self._settings
@@ -35,7 +51,8 @@ class SpecialistDialer:
                         "To": cfg.twilio_specialist_phone,
                         "From": cfg.twilio_phone_number,
                         "Twiml": twiml,
-                        "StatusCallback": f"{cfg.specialist_status_webhook_url}/{handoff_id}",
+                        "StatusCallback": f"{cfg.specialist_status_webhook_url}/{handoff_id}/{attempt}",
+                        "StatusCallbackEvent": ["initiated", "completed"],
                     },
                     auth=(cfg.twilio_account_sid, cfg.twilio_auth_token),
                 )
@@ -44,5 +61,5 @@ class SpecialistDialer:
             logger.warning(
                 "specialist_dial_failed", handoff_id=handoff_id, error_type=type(exc).__name__
             )
-            return DIAL_FAILED
+            return DIAL_RESERVED if isinstance(exc, _OUTCOME_UNKNOWN) else DIAL_FAILED
         return DIALING

@@ -33,7 +33,7 @@ from voice_agent.main import create_app
 from voice_agent.runtime import drain, orchestrator
 from voice_agent.services.twilio_trust import CallerTrustService
 from voice_agent.speech import DID_NOT_CATCH
-from voice_agent.stores.durable import SQLiteDurableStore
+from voice_agent.stores.durable import AuditEvent, SQLiteDurableStore
 from voice_agent.stores.hot_state import InMemoryHotStateStore
 
 RELAY = "/ws/conversation-relay"
@@ -48,6 +48,12 @@ TWILIO_APP: dict[str, Any] = {
     "twilio_validate_signature": True,
     "twilio_public_domain": "https://voice.example.com",
 }
+DIALING_APP: dict[str, Any] = {
+    "twilio_account_sid": "AC1",
+    "twilio_auth_token": "token",
+    "twilio_phone_number": "+18005550199",
+    "twilio_specialist_phone": "+15550107777",
+}
 
 
 def _app(**overrides: Any) -> Any:
@@ -58,16 +64,18 @@ def _spoken(frames: list[dict[str, Any]]) -> str:
     return "".join(str(f.get("token", "")) for f in frames if f["type"] == "text")
 
 
+def _setup(call_sid: str) -> dict[str, str]:
+    return {
+        "type": "setup",
+        "sessionId": f"VX_{call_sid}",
+        "callSid": call_sid,
+        "from": MAYA,
+        "to": "+18005550199",
+    }
+
+
 def _start(ws: WebSocketTestSession, call_sid: str) -> str:
-    ws.send_json(
-        {
-            "type": "setup",
-            "sessionId": f"VX_{call_sid}",
-            "callSid": call_sid,
-            "from": MAYA,
-            "to": "+18005550199",
-        }
-    )
+    ws.send_json(_setup(call_sid))
     return _spoken(receive_turn_frames(ws)[0])
 
 
@@ -617,6 +625,145 @@ def test_promised_transfer_survives_a_second_tool_and_an_interruption(
     assert _briefing(frames[-1])["reason_code"] == "runtime_error"
 
 
+def test_verified_callers_key_press_starts_a_promised_transfer() -> None:
+    app = _app()
+    with TestClient(app) as client:
+        second_tool_started = asyncio.Event()
+
+        async def _two_tools(**_: Any) -> AsyncIterator[LLMChunk]:
+            yield LLMChunk(type="tool_call", tool_name="freeze_card", tool_args={})
+            second_tool_started.set()
+            await asyncio.sleep(30)
+
+        async def _fail(_: str) -> None:
+            raise OSError("card service unavailable")
+
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_KEY")
+            _verify(ws)
+            app.state.durable.freeze_card, app.state.llm.stream_turn = _fail, _two_tools
+            ws.send_json({"type": "prompt", "voicePrompt": "do both", "last": True})
+            _wait_until(second_tool_started.is_set)
+            _press(ws, "0")
+            frames = _frames_until_end(ws)
+    assert _briefing(frames[-1])["reason_code"] == "runtime_error"
+
+
+def test_failed_freeze_transfers_even_when_its_audit_entry_cannot_be_saved() -> None:
+    app = _app()
+    with TestClient(app) as client:
+        durable = app.state.durable
+        append_audit_event = durable.append_audit_event
+        freeze_started, caller_spoke = asyncio.Event(), asyncio.Event()
+
+        async def _freeze(_: str) -> None:
+            freeze_started.set()
+            await caller_spoke.wait()
+            raise OSError("card service unavailable")
+
+        async def _audit(call_sid: str, event_type: str, *args: Any, **kwargs: Any) -> None:
+            if event_type == "TOOL_ERROR":
+                raise OSError("database unavailable")
+            await append_audit_event(call_sid, event_type, *args, **kwargs)
+            if event_type == "BARGE_IN":
+                caller_spoke.set()
+
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_NO_AUDIT")
+            _verify(ws)
+            durable.freeze_card, durable.append_audit_event = _freeze, _audit
+            ws.send_json({"type": "prompt", "voicePrompt": "freeze my card", "last": True})
+            _wait_until(freeze_started.is_set)
+            app.state.settings.tool_timeout_ms = 100
+            ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": "I am locking"})
+            frames = _frames_until_end(ws)
+    assert _briefing(frames[-1])["reason_code"] == "runtime_error"
+
+
+def test_reconnect_during_a_card_freeze_goes_to_a_specialist() -> None:
+    app = _app()
+    with TestClient(app) as client, ExitStack() as sockets:
+        freeze_started, reconnected = asyncio.Event(), asyncio.Event()
+
+        async def _freeze(_: str) -> None:
+            freeze_started.set()
+            await reconnected.wait()
+            raise OSError("card service unavailable")
+
+        old = sockets.enter_context(client.websocket_connect(RELAY))
+        _start(old, "CA_MID_FREEZE")
+        _verify(old)
+        app.state.durable.freeze_card = _freeze
+        old.send_json({"type": "prompt", "voicePrompt": "freeze my card", "last": True})
+        _wait_until(freeze_started.is_set)
+        new = sockets.enter_context(client.websocket_connect(RELAY))
+        new.send_json(_setup("CA_MID_FREEZE"))
+        briefing = _briefing(_frames_until_end(new)[-1])
+        reconnected.set()
+        handoffs = client.get("/api/handoffs").json()["handoffs"]
+    assert any(
+        "freeze_card outcome unconfirmed" in action for action in briefing["executed_actions"]
+    )
+    assert [h["call_sid"] for h in handoffs] == ["CA_MID_FREEZE"]
+
+
+def test_reconnect_after_a_successful_freeze_resumes_the_call() -> None:
+    app = _app()
+    with TestClient(app) as client, ExitStack() as sockets:
+        stream_turn = app.state.llm.stream_turn
+        frozen = asyncio.Event()
+
+        async def _stream(**kwargs: Any) -> AsyncIterator[LLMChunk]:
+            async for chunk in stream_turn(**kwargs):
+                yield chunk
+            frozen.set()
+            await asyncio.sleep(30)
+
+        old = sockets.enter_context(client.websocket_connect(RELAY))
+        _start(old, "CA_FROZEN")
+        _verify(old)
+        app.state.llm.stream_turn = _stream
+        old.send_json({"type": "prompt", "voicePrompt": "freeze my card", "last": True})
+        _wait_until(frozen.is_set)
+        new = sockets.enter_context(client.websocket_connect(RELAY))
+        assert "Welcome back" in _start(new, "CA_FROZEN")
+        assert client.get("/api/handoffs").json()["handoffs"] == []
+
+
+def test_promised_transfer_survives_a_dropped_connection() -> None:
+    app = _app()
+    with TestClient(app) as client:
+        durable = app.state.durable
+        append_turn = durable.append_turn
+        promised = asyncio.Event()
+
+        async def _fail(_: str) -> None:
+            raise OSError("card service unavailable")
+
+        async def _slow_reply(
+            call_sid: str, turn_id: int, role: str, *args: Any, **kwargs: Any
+        ) -> None:
+            if role == "assistant":
+                promised.set()
+                await asyncio.sleep(0.5)
+            await append_turn(call_sid, turn_id, role, *args, **kwargs)
+
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_PROMISED")
+            _verify(ws)
+            durable.freeze_card, durable.append_turn = _fail, _slow_reply
+            ws.send_json({"type": "prompt", "voicePrompt": "freeze my card", "last": True})
+            _wait_until(promised.is_set)
+            ws.close(code=1006)
+        durable.append_turn = append_turn
+        with client.websocket_connect(RELAY) as ws:
+            ws.send_json(_setup("CA_PROMISED"))
+            frames = _frames_until_end(ws)
+        handoffs = client.get("/api/handoffs").json()["handoffs"]
+    assert _briefing(frames[-1])["reason_code"] == "runtime_error"
+    assert [h["call_sid"] for h in handoffs] == ["CA_PROMISED"]
+
+
 def test_nothing_is_spoken_after_a_late_transfer() -> None:
     app = _app(tool_timeout_ms=100)
     with TestClient(app) as client:
@@ -952,7 +1099,7 @@ def test_simultaneous_redials_ring_the_specialist_once() -> None:
         rung: list[str] = []
         ringing = asyncio.Event()
 
-        async def _dial(handoff_id: str) -> str:
+        async def _dial(handoff_id: str, _: int) -> str:
             rung.append(handoff_id)
             ringing.set()
             await asyncio.sleep(0.2)
@@ -1151,10 +1298,10 @@ def test_dial_cut_off_by_a_restart_can_be_repeated(monkeypatch: pytest.MonkeyPat
     with TestClient(app) as client:
         client.post("/webhooks/handoff", data={"CallSid": "CA_CUT", "SessionStatus": "failed"})
 
-        async def _cancelled(_: str) -> str:
+        async def _cancelled(*_: Any) -> str:
             raise asyncio.CancelledError
 
-        async def _answered(_: str) -> str:
+        async def _answered(*_: Any) -> str:
             return "specialist_dialing"
 
         app.state.specialist_dialer.dial = _cancelled
@@ -1177,9 +1324,10 @@ def test_claim_reports_a_handoff_that_someone_else_resolved_meanwhile() -> None:
         client.post("/webhooks/handoff", data={"CallSid": "CA_GONE", "SessionStatus": "failed"})
         reserve = app.state.durable.reserve_handoff_dial
 
-        async def _resolved_first(handoff_id: str) -> bool:
+        async def _resolved_first(handoff_id: str) -> int | None:
             await app.state.durable.update_handoff_status(handoff_id, status="RESOLVED")
-            return bool(await reserve(handoff_id))
+            attempt: int | None = await reserve(handoff_id)
+            return attempt
 
         app.state.durable.reserve_handoff_dial = _resolved_first
         claimed = client.post("/api/handoffs/CA_GONE/claim", json={"supervisor_name": "Ada"}).json()
@@ -1221,7 +1369,7 @@ async def test_claimed_session_refuses_saves_from_the_connection_it_replaced() -
 def test_unclaimed_handoff_cannot_ring_the_specialist() -> None:
     with TestClient(_app()) as client:
         client.post("/webhooks/handoff", data={"CallSid": "CA_IDLE", "SessionStatus": "failed"})
-        client.post("/webhooks/specialist-status/CA_IDLE", data={"CallStatus": "busy"})
+        client.post("/webhooks/specialist-status/CA_IDLE/0", data={"CallStatus": "busy"})
         (idle,) = client.get("/api/handoffs").json()["handoffs"]
         assert idle["dial_status"] is None
         client.post("/webhooks/handoff", data={"CallSid": "CA_WAIT", "SessionStatus": "failed"})
@@ -1263,10 +1411,102 @@ async def test_database_from_an_earlier_release_is_upgraded_in_place(tmp_path: P
     await store.close()
     with sqlite3.connect(path) as connection:
         connection.execute("ALTER TABLE handoffs DROP COLUMN dial_status")
+        connection.execute("ALTER TABLE handoffs DROP COLUMN dial_attempt")
     store = SQLiteDurableStore(str(path))
     await store.init_schema()
     assert await store.list_handoffs() == []
-    assert not await store.reserve_handoff_dial("missing")
+    assert await store.reserve_handoff_dial("missing") is None
+    await store.close()
+
+
+@pytest.mark.parametrize(
+    ("error", "call_status", "expected"),
+    [
+        (httpx.ReadTimeout("no answer from Twilio"), None, "specialist_dialing"),
+        (httpx.ReadTimeout("no answer from Twilio"), "initiated", "specialist_dialing"),
+        (httpx.ReadTimeout("no answer from Twilio"), "busy", "specialist_dial_failed"),
+        (httpx.ConnectError("Twilio not reached"), None, "specialist_dial_failed"),
+    ],
+)
+def test_specialist_is_not_rung_twice_when_twilios_answer_is_lost(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, call_status: str | None, expected: str
+) -> None:
+    placed: list[dict[str, Any]] = []
+
+    async def _twilio(self: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
+        placed.append(kwargs["data"])
+        raise error
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _twilio)
+    app = _app(**DIALING_APP)
+    with TestClient(app) as client:
+        client.post("/webhooks/handoff", data={"CallSid": "CA_LOST", "SessionStatus": "failed"})
+        claimed = client.post("/api/handoffs/CA_LOST/claim", json={"supervisor_name": "Ada"})
+        assert claimed.status_code == 200
+        if call_status:
+            callback = httpx.URL(placed[0]["StatusCallback"]).path
+            assert client.post(callback, data={"CallStatus": call_status}).status_code == 204
+        if call_status == "initiated":
+            monkeypatch.setattr(dial_status, "DIAL_RESERVATION_SECONDS", -1)
+        (row,) = client.get("/api/handoffs").json()["handoffs"]
+        redial = client.post("/api/handoffs/CA_LOST/dial")
+    assert "initiated" in placed[0]["StatusCallbackEvent"]
+    assert row["dial_status"] == expected
+    assert redial.status_code == (200 if expected == "specialist_dial_failed" else 409)
+
+
+def test_late_result_of_an_earlier_specialist_call_does_not_end_the_current_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    placed: list[dict[str, Any]] = []
+
+    async def _twilio(self: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
+        placed.append(kwargs["data"])
+        return httpx.Response(201, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _twilio)
+    with TestClient(_app(**DIALING_APP)) as client:
+        client.post("/webhooks/handoff", data={"CallSid": "CA_LATE", "SessionStatus": "failed"})
+        client.post("/api/handoffs/CA_LATE/claim", json={"supervisor_name": "Ada"})
+        first = httpx.URL(placed[0]["StatusCallback"]).path
+        client.post(first, data={"CallStatus": "no-answer"})
+        assert client.post("/api/handoffs/CA_LATE/dial").status_code == 200
+        client.post(first, data={"CallStatus": "no-answer"})
+        (row,) = client.get("/api/handoffs").json()["handoffs"]
+        third = client.post("/api/handoffs/CA_LATE/dial")
+    assert (row["dial_status"], third.status_code, len(placed)) == ("specialist_dialing", 409, 2)
+
+
+@pytest.mark.parametrize(
+    "failure", [sqlite3.OperationalError("disk full"), asyncio.CancelledError()]
+)
+async def test_handoff_is_not_saved_when_its_audit_entry_fails(failure: BaseException) -> None:
+    store = SQLiteDurableStore(":memory:")
+    await store.init_schema()
+    handoff = {
+        "handoff_id": "HO-1",
+        "call_sid": "CA_TX",
+        "reason_code": "runtime_error",
+        "urgency": "HIGH",
+        "status": "QUEUED",
+        "packet": {},
+    }
+    audit = AuditEvent("CA_TX", "HANDOFF_INITIATED", "WARN", "Queued.")
+    connection = await store._get_conn()
+    execute = connection.execute
+
+    async def _fail_audit(sql: str, *args: Any) -> Any:
+        if "audit_events" in sql:
+            raise failure
+        return await execute(sql, *args)
+
+    connection.execute = _fail_audit  # type: ignore[assignment, method-assign]
+    with pytest.raises(type(failure)):
+        await store.save_handoff_if_absent(handoff, audit)
+    connection.execute = execute  # type: ignore[method-assign]
+    await store.append_memory(MAYA, "Another writer commits.")
+    assert await store.list_handoffs() == []
+    assert await store.save_handoff_if_absent(handoff, audit)
     await store.close()
 
 

@@ -23,7 +23,6 @@ import { maskDigits } from "@/lib/redaction";
 
 interface CallSimulatorProps {
   onCallStarted: (callSid: string) => void;
-  identityVerified?: boolean;
 }
 
 type SimulatorMobileView = "controls" | "conversation" | "frames";
@@ -137,7 +136,6 @@ const returnFocusToConversationTab = returnFocusTo("sim-tab-conversation");
 
 export const CallSimulator = memo(function CallSimulator({
   onCallStarted,
-  identityVerified = false,
 }: CallSimulatorProps) {
   const [selectedPresetId, setSelectedPresetId] = useState(PRESETS[0].id);
   const [utterance, setUtterance] = useState("");
@@ -182,7 +180,7 @@ export const CallSimulator = memo(function CallSimulator({
 
   const sim = useRelaySimulator(onCallStarted, {
     onAssistantClause: voice.speakClause,
-    identityVerified,
+    onReplyCutOff: voice.resetTurnSpeech,
   });
   sendPromptRef.current = sim.sendPrompt;
   sendInterruptRef.current = sim.sendInterrupt;
@@ -615,10 +613,7 @@ export const CallSimulator = memo(function CallSimulator({
                   key={digit}
                   type="button"
                   disabled={!sim.connected}
-                  onClick={() => {
-                    if (!identityVerified) voice.resetTurnSpeech();
-                    sim.sendDtmf(digit);
-                  }}
+                  onClick={() => sim.sendDtmf(digit)}
                   aria-label={`DTMF ${digit}`}
                   className="font-mono-tech ops-transition ops-btn-secondary min-h-11 rounded-[6px] text-[14px] font-semibold disabled:cursor-not-allowed disabled:opacity-40"
                 >

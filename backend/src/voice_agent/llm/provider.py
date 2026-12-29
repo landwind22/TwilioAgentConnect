@@ -8,8 +8,8 @@ from typing import Any, Literal, Protocol
 from voice_agent import speech
 from voice_agent.config import Settings
 
-_GROUPED_THOUSANDS = r"\d{1,3}(?:[. \u00a0\u202f]\d{3})+(?:,\d{1,2})?"
-_AMOUNT = rf"({_GROUPED_THOUSANDS}|[\d,]+(?:\.\d{{1,2}})?)"
+_GROUPED_THOUSANDS = r"\d{1,3}(?:[. \u00a0\u202f]\d{3}){1,3}(?:,\d{1,2})?"
+_AMOUNT = rf"({_GROUPED_THOUSANDS}|[\d,]{{1,15}}(?:\.\d{{1,2}})?)"
 _DOLLAR_AMOUNT_RE = re.compile(rf"\$\s*{_AMOUNT}")
 _NAMED_AMOUNT_RE = re.compile(rf"\b{_AMOUNT}\s*(?:d[oó]lar(?:es)?|dollars?|usd)\b", re.IGNORECASE)
 _PLAIN_AMOUNT_RE = re.compile(rf"\b{_AMOUNT}\b")
