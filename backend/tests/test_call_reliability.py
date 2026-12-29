@@ -1,0 +1,589 @@
+"""What callers, specialists and operators must be able to rely on when something goes wrong."""
+
+import asyncio
+import importlib.util
+import json
+import re
+import time
+from collections.abc import AsyncIterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from xml.etree import ElementTree as ET
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from starlette.testclient import WebSocketTestSession
+from starlette.websockets import WebSocketDisconnect
+from twilio.request_validator import RequestValidator
+
+from voice_agent.config import isolated_mock_settings
+from voice_agent.evals.runner import receive_turn_frames
+from voice_agent.llm.provider import (
+    AnthropicStreamingProvider,
+    GeminiStreamingProvider,
+    LLMChunk,
+    OpenAIStreamingProvider,
+)
+from voice_agent.main import create_app
+from voice_agent.speech import DID_NOT_CATCH
+
+RELAY = "/ws/conversation-relay"
+MAYA = "+15550100100"
+CARD = "4111 1111 1111 1111"
+LOCAL_APP: dict[str, Any] = {}
+TWILIO_APP: dict[str, Any] = {
+    "app_env": "staging",
+    "operator_api_key": "ops-key",
+    "twilio_account_sid": "AC1",
+    "twilio_auth_token": "token",
+    "twilio_validate_signature": True,
+    "twilio_public_domain": "https://voice.example.com",
+}
+
+
+def _app(**overrides: Any) -> Any:
+    return create_app(isolated_mock_settings(**overrides))
+
+
+def _spoken(frames: list[dict[str, Any]]) -> str:
+    return "".join(str(f.get("token", "")) for f in frames if f["type"] == "text")
+
+
+def _start(ws: WebSocketTestSession, call_sid: str) -> str:
+    ws.send_json(
+        {
+            "type": "setup",
+            "sessionId": f"VX_{call_sid}",
+            "callSid": call_sid,
+            "from": MAYA,
+            "to": "+18005550199",
+        }
+    )
+    return _spoken(receive_turn_frames(ws)[0])
+
+
+def _press(ws: WebSocketTestSession, keys: str) -> None:
+    for key in keys:
+        ws.send_json({"type": "dtmf", "digit": key})
+
+
+def _verify(ws: WebSocketTestSession) -> str:
+    _press(ws, "4821")
+    return _spoken(receive_turn_frames(ws)[0])
+
+
+def _say(ws: WebSocketTestSession, text: str) -> tuple[str, dict[str, Any] | None]:
+    ws.send_json({"type": "prompt", "voicePrompt": text, "last": True})
+    frames, end = receive_turn_frames(ws)
+    return _spoken(frames), end
+
+
+def _briefing(end: dict[str, Any] | None) -> dict[str, Any]:
+    assert end is not None, "the caller was never transferred"
+    packet: dict[str, Any] = json.loads(end["handoffData"])
+    return packet
+
+
+def _wait_until(check: Any, timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline, "condition was not reached in time"
+        time.sleep(0.02)
+
+
+def _room(twiml: str) -> str:
+    conference = ET.fromstring(twiml).find(".//Conference")
+    assert conference is not None and conference.text
+    return conference.text
+
+
+# --- who may connect
+
+
+@pytest.mark.parametrize(
+    ("signed_url", "accepted"),
+    [
+        ("wss://voice.example.com/ws/conversation-relay", True),
+        ("wss://attacker.example.com/ws/conversation-relay", False),
+    ],
+)
+def test_relay_accepts_only_the_signature_twilio_computes_for_its_wss_url(
+    signed_url: str, accepted: bool
+) -> None:
+    signature = RequestValidator("token").compute_signature(signed_url, {})
+    with TestClient(_app(**TWILIO_APP)) as client:
+        if accepted:
+            with client.websocket_connect(RELAY, headers={"X-Twilio-Signature": signature}) as ws:
+                assert _start(ws, "CA_SIGNED")
+        else:
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect(RELAY, headers={"X-Twilio-Signature": signature}):
+                    pass
+
+
+def test_operator_key_is_not_accepted_in_the_ops_socket_url() -> None:
+    with TestClient(_app(operator_api_key="ops-key")) as client:
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/ws/ops?api_key=ops-key"):
+                pass
+        with client.websocket_connect("/ws/ops", headers={"X-API-Key": "ops-key"}):
+            pass
+
+
+@pytest.mark.parametrize("domain", ["voice.example.com", "https://voice.example.com/"])
+def test_public_domain_works_with_or_without_a_scheme(domain: str) -> None:
+    settings = isolated_mock_settings(twilio_public_domain=domain)
+    assert settings.websocket_public_url == "wss://voice.example.com/ws/conversation-relay"
+    assert settings.handoff_webhook_url == "https://voice.example.com/webhooks/handoff"
+
+
+# --- how a call ends
+
+
+def test_hanging_up_ends_the_call_at_once() -> None:
+    with TestClient(_app()) as client:
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_HANGUP")
+            ws.close(code=1000)
+            _wait_until(lambda: client.get("/api/calls/CA_HANGUP").json()["status"] == "CLOSED")
+        assert client.get("/api/calls/CA_HANGUP").json()["ended_at"]
+
+
+@pytest.mark.parametrize("close_code", [1001, 1005, 1006, 1011])
+def test_dropped_socket_stays_live_until_the_reconnect_window_closes(close_code: int) -> None:
+    app = _app(call_sweep_interval_seconds=0.05)
+    with TestClient(app) as client:
+        assert client.portal is not None
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_DROP")
+            ws.close(code=close_code)
+        time.sleep(0.2)
+        assert client.get("/api/calls/CA_DROP").json()["status"] == "LIVE"
+
+        client.portal.call(app.state.hot_state.delete_session, "CA_DROP")
+        _wait_until(lambda: client.get("/api/calls/CA_DROP").json()["status"] == "CLOSED")
+        events = client.get("/api/calls/CA_DROP").json()["audit_events"]
+        assert "CALL_ENDED" in {e["event_type"] for e in events}
+
+
+def test_twilio_completed_callback_ends_a_dropped_call_without_a_transfer() -> None:
+    with TestClient(_app()) as client:
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_DONE")
+            ws.close(code=1006)
+        response = client.post(
+            "/webhooks/handoff", data={"CallSid": "CA_DONE", "SessionStatus": "completed"}
+        )
+        assert list(ET.fromstring(response.text)) == []
+        assert client.get("/api/calls/CA_DONE").json()["status"] == "CLOSED"
+        assert client.get("/api/handoffs").json()["handoffs"] == []
+
+
+# --- frames
+
+
+def test_unknown_frame_types_do_not_end_the_call() -> None:
+    with TestClient(_app()) as client:
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_FUTURE")
+            ws.send_json({"type": "something-twilio-adds-later", "value": 1})
+            spoken, end = _say(ws, "hello")
+            assert spoken and end is None
+
+
+def test_malformed_frame_transfers_the_caller_and_keeps_card_data_out_of_the_log(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with TestClient(_app()) as client:
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_MALFORMED")
+            ws.send_json({"type": "prompt", "voicePrompt": [f"my card is {CARD}"]})
+            _, end = receive_turn_frames(ws)
+            assert _briefing(end)["reason_code"] == "runtime_error"
+    logged = capsys.readouterr()
+    assert "relay_ws_error" in logged.out
+    assert "4111" not in logged.out + logged.err
+
+
+def test_partial_transcripts_never_act_on_the_account() -> None:
+    with TestClient(_app()) as client:
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_PARTIAL")
+            _verify(ws)
+            ws.send_json({"type": "prompt", "voicePrompt": "freeze my card", "last": False})
+            _say(ws, "hello")
+        detail = client.get("/api/calls/CA_PARTIAL").json()
+    assert not [t for turn in detail["turns"] for t in turn["tool_events"]]
+
+
+# --- keypad
+
+
+def test_star_clears_a_mistyped_pin_and_a_lone_hash_costs_no_attempt() -> None:
+    with TestClient(_app()) as client:
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_STAR")
+            _press(ws, "#99*")
+            assert "Maya Lin" in _verify(ws)
+        guardrail = client.get("/api/calls/CA_STAR").json()["guardrail"]
+    assert guardrail["identity_verified"] is True
+    assert guardrail["failed_verification_attempts"] == 0
+
+
+def test_keys_pressed_after_verification_cannot_lock_the_caller_out() -> None:
+    with TestClient(_app()) as client:
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_KEYS")
+            _verify(ws)
+            _press(ws, "1111" * 3)
+            spoken, end = _say(ws, "show my recent transactions")
+    assert end is None
+    assert "flagged charge" in spoken
+
+
+# --- failures while serving
+
+
+def test_card_freeze_interrupted_by_the_caller_is_audited_and_briefed() -> None:
+    app = _app()
+    with TestClient(app) as client:
+        assert client.portal is not None
+        write_started = asyncio.Event()
+        append_observation = app.state.memory.append_observation
+
+        async def _slow_observation(*args: Any, **kwargs: Any) -> Any:
+            write_started.set()
+            await asyncio.sleep(0.3)
+            return await append_observation(*args, **kwargs)
+
+        app.state.memory.append_observation = _slow_observation
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_BARGE")
+            _verify(ws)
+            ws.send_json({"type": "prompt", "voicePrompt": "freeze my card", "last": True})
+            _wait_until(write_started.is_set)
+            ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": ""})
+            _, end = _say(ws, "let me talk to a human")
+            assert "freeze_card succeeded" in _briefing(end)["executed_actions"]
+        customer = client.portal.call(app.state.durable.get_customer_by_phone, MAYA)
+        assert customer["card_status"] == "FROZEN"
+        audited = [
+            e["metadata"].get("tool_name")
+            for e in client.get("/api/calls/CA_BARGE").json()["audit_events"]
+        ]
+    assert audited.count("freeze_card") == 1
+
+
+def test_slow_database_does_not_slow_down_the_spoken_reply() -> None:
+    app = _app()
+    with TestClient(app) as client:
+        save_frames = app.state.durable.append_wire_frames
+
+        async def _slow_save(*args: Any) -> None:
+            await asyncio.sleep(0.2)
+            await save_frames(*args)
+
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_SLOW_DB")
+            _verify(ws)
+            app.state.durable.append_wire_frames = _slow_save
+            started = time.monotonic()
+            ws.send_json({"type": "prompt", "voicePrompt": "Status check", "last": True})
+            frames, _ = receive_turn_frames(ws)
+            took = time.monotonic() - started
+            app.state.durable.append_wire_frames = save_frames
+            ws.close(code=1000)
+        assert len(frames) > 20
+        assert took < len(frames) * 0.2 / 2
+        recorded = [
+            f["payload"]
+            for f in client.get("/api/calls/CA_SLOW_DB").json()["wire_frames"]
+            if f["direction"] == "outbound"
+        ]
+    assert _spoken(recorded).endswith(_spoken(frames))
+
+
+def test_database_outage_mid_call_still_reaches_a_specialist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _app()
+    with TestClient(app) as client:
+
+        async def _unavailable(*_: Any, **__: Any) -> Any:
+            raise OSError("database unavailable")
+
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_OUTAGE")
+            with monkeypatch.context() as outage:
+                for write in (
+                    "append_wire_frames",
+                    "append_audit_event",
+                    "append_turn",
+                    "save_handoff_if_absent",
+                    "upsert_call",
+                    "ping",
+                ):
+                    outage.setattr(app.state.durable, write, _unavailable)
+                _, end = _say(ws, "hello")
+                assert client.get("/health/ready").status_code == 503
+        assert client.get("/health/ready").status_code == 200
+
+        assert client.get("/api/handoffs").json()["handoffs"] == []
+        form = {"CallSid": "CA_OUTAGE", "SessionStatus": "ended", "HandoffData": ""}
+        form["HandoffData"] = (end or {}).get("handoffData", "")
+        room = _room(client.post("/webhooks/handoff", data=form).text)
+        client.post("/webhooks/handoff", data=form)
+        queued = client.get("/api/handoffs").json()["handoffs"]
+        assert [h["handoff_id"] for h in queued] == [_briefing(end)["handoff_id"]]
+        assert room == f"aegis-handoff-{queued[0]['handoff_id']}"
+        assert client.get("/api/calls/CA_OUTAGE").json()["status"] == "HANDOFF"
+
+
+def test_relay_failure_puts_the_caller_on_the_desk_with_what_was_done() -> None:
+    with TestClient(_app()) as client:
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_FAILED")
+            _verify(ws)
+            _say(ws, "freeze my card")
+            ws.close(code=1006)
+        form = {"CallSid": "CA_FAILED", "SessionStatus": "failed", "ErrorCode": "64105"}
+        room = _room(client.post("/webhooks/handoff", data=form).text)
+        (handoff,) = client.get("/api/handoffs").json()["handoffs"]
+        assert room == f"aegis-handoff-{handoff['handoff_id']}" == "aegis-handoff-CA_FAILED"
+        assert handoff["packet"]["customer_name"] == "Maya Lin"
+        assert handoff["packet"]["verification_status"] == "VERIFIED"
+        assert handoff["packet"]["executed_actions"] == ["freeze_card succeeded"]
+        assert client.get("/api/calls/CA_FAILED").json()["status"] == "HANDOFF"
+
+
+def test_empty_model_reply_is_not_silence() -> None:
+    app = _app()
+
+    async def _nothing(**_: Any) -> AsyncIterator[LLMChunk]:
+        yield LLMChunk(type="tool_call", tool_name="a_tool_that_does_not_exist")
+        yield LLMChunk(type="done")
+
+    with TestClient(app) as client:
+        app.state.llm.stream_turn = _nothing
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_EMPTY")
+            assert _say(ws, "hello") == (DID_NOT_CATCH.en, None)
+
+
+# --- languages
+
+
+@pytest.mark.parametrize(
+    ("language", "freeze", "ask_pin", "frozen", "human", "announcement"),
+    [
+        (
+            "es-US",
+            "Por favor, congela mi tarjeta ahora",
+            "Ingrese su PIN",
+            "está congelada",
+            "Quiero hablar con una persona",
+            "Le comunico ahora",
+        ),
+        (
+            "fr-FR",
+            "Bloquez ma carte maintenant, s'il vous plaît",
+            "code PIN à quatre chiffres",
+            "est bloquée",
+            "Je veux parler à une personne",
+            "Je vous mets en relation",
+        ),
+    ],
+)
+def test_caller_is_served_and_transferred_in_their_language(
+    language: str, freeze: str, ask_pin: str, frozen: str, human: str, announcement: str
+) -> None:
+    with TestClient(_app()) as client:
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, f"CA_{language[:2]}")
+            ws.send_json({"type": "config-updated", "language": language})
+            assert ws.receive_json()["type"] == "language"
+
+            assert ask_pin in _say(ws, freeze)[0]
+            assert "Maya Lin" in _verify(ws)
+            assert frozen in _say(ws, freeze)[0]
+            _, end = _say(ws, human)
+        assert _briefing(end)["language"] == language
+        twiml = client.post(
+            "/webhooks/handoff", data={"HandoffData": (end or {})["handoffData"]}
+        ).text
+    say = ET.fromstring(twiml).find("Say")
+    assert say is not None and say.text
+    assert say.attrib["language"] == language
+    assert say.text.startswith(announcement)
+
+
+# --- TwiML
+
+
+def test_twiml_lets_twilio_reconnect_and_leaves_the_greeting_to_the_runtime() -> None:
+    with TestClient(_app()) as client:
+        relay = ET.fromstring(client.post("/twiml").text).find(".//ConversationRelay")
+        assert relay is not None
+        with client.websocket_connect(RELAY) as ws:
+            assert "recorded" in _start(ws, "CA_GREETING")
+    assert "welcomeGreeting" not in relay.attrib
+    assert relay.attrib["applicationReconnect"] == "true"
+    voices = [language.attrib["voice"] for language in relay.findall("Language")]
+    assert len(set(voices)) == 3
+    assert all(re.fullmatch(r"[A-Za-z0-9]{20}-flash_v2_5", voice) for voice in voices)
+
+
+def _lambda_room(event: dict[str, Any]) -> str:
+    source = Path(__file__).parents[2] / "infra/aws/terraform/lambda_failover.py"
+    spec = importlib.util.spec_from_file_location("lambda_failover", source)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return _room(module.lambda_handler(event, None)["body"])
+
+
+def test_failover_lambda_never_puts_two_callers_in_one_room() -> None:
+    assert _lambda_room({"body": "CallSid=CA123&From=%2B1555"}) == "aegis-handoff-CA123"
+    assert _lambda_room({}) != _lambda_room({})
+
+
+# --- operators
+
+
+def test_force_handoff_reports_a_transfer_that_did_not_happen() -> None:
+    app = _app()
+
+    async def _caller_already_gone(_: str) -> bool:
+        return False
+
+    with TestClient(app) as client:
+        app.state.drain.register("CA_GONE", _caller_already_gone)
+        response = client.post("/api/calls/CA_GONE/force-handoff")
+        app.state.drain.unregister("CA_GONE")
+    assert response.status_code == 404
+
+
+def test_second_evaluation_run_is_refused_while_one_is_running() -> None:
+    app = _app()
+    with TestClient(app) as client:
+        assert client.portal is not None
+        client.portal.call(app.state.eval_run_lock.acquire)
+        assert client.post("/api/evals/run").status_code == 409
+        client.portal.call(app.state.eval_run_lock.release)
+        assert client.post("/api/evals/run").status_code == 200
+
+
+def test_drain_lifts_itself_only_where_no_real_calls_arrive() -> None:
+    with TestClient(_app(demo_drain_resume_seconds=1)) as client:
+        body = client.post("/api/admin/drain", json={"draining": True}).json()
+        assert (body["draining"], body["resumes_in_seconds"]) == (True, 1)
+        _wait_until(lambda: client.get("/health/ready").status_code == 200)
+
+    with TestClient(_app(**TWILIO_APP)) as client:
+        body = client.post(
+            "/api/admin/drain", json={"draining": True}, headers={"X-API-Key": "ops-key"}
+        ).json()
+        assert (body["draining"], body["resumes_in_seconds"]) == (True, None)
+
+
+@pytest.mark.parametrize(
+    ("twilio_status", "dial_status"),
+    [(201, "specialist_dialing"), (400, "specialist_dial_failed")],
+)
+def test_claiming_a_handoff_rings_the_specialist_into_the_callers_room(
+    monkeypatch: pytest.MonkeyPatch, twilio_status: int, dial_status: str
+) -> None:
+    calls: list[dict[str, str]] = []
+
+    async def _twilio(self: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
+        calls.append(kwargs["data"])
+        return httpx.Response(twilio_status, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _twilio)
+    app = _app(
+        twilio_account_sid="AC1",
+        twilio_auth_token="token",
+        twilio_phone_number="+18005550199",
+        twilio_specialist_phone="+15550107777",
+    )
+    with TestClient(app) as client:
+        client.post("/webhooks/handoff", data={"CallSid": "CA_RING", "SessionStatus": "failed"})
+        claimed = client.post("/api/handoffs/CA_RING/claim", json={"supervisor_name": "Ops"})
+        again = client.post("/api/handoffs/CA_RING/claim", json={"supervisor_name": "Ops"})
+    assert claimed.json()["dial_status"] == dial_status
+    assert again.status_code == 409
+    (call,) = calls
+    assert (call["To"], call["From"]) == ("+15550107777", "+18005550199")
+    assert _room(call["Twiml"]) == claimed.json()["conference_room"]
+
+
+# --- model requests
+
+CALL_HISTORY = [
+    {"role": "assistant", "content": "You have reached fraud protection."},
+    {"role": "user", "content": "Hello"},
+    {"role": "assistant", "content": ""},
+]
+
+
+async def _drain_turn(provider: Any) -> None:
+    async for _ in provider.stream_turn(
+        system_prompt="sys",
+        history=CALL_HISTORY,
+        user_text="Lock my card",
+        verified=True,
+        custom_parameters={},
+        tool_schemas=[{"name": "freeze_card", "description": "", "parameters": {}}],
+    ):
+        pass
+
+
+async def _no_events() -> AsyncIterator[Any]:
+    for event in ():
+        yield event
+
+
+async def test_model_requests_match_what_the_current_default_models_accept() -> None:
+    sent: dict[str, dict[str, Any]] = {}
+
+    def _capture(name: str) -> Any:
+        async def _call(**kwargs: Any) -> AsyncIterator[Any]:
+            sent[name] = kwargs
+            return _no_events()
+
+        return _call
+
+    class _MessageStream:
+        async def __aenter__(self) -> AsyncIterator[Any]:
+            return _no_events()
+
+        async def __aexit__(self, *_: Any) -> None:
+            return None
+
+    def _anthropic_stream(**kwargs: Any) -> _MessageStream:
+        sent["anthropic"] = kwargs
+        return _MessageStream()
+
+    openai = OpenAIStreamingProvider(api_key="fake")
+    openai._client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_capture("openai")))
+    )
+    gemini = GeminiStreamingProvider(api_key="fake")
+    gemini._client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=_capture("gemini")))
+    )
+    anthropic = AnthropicStreamingProvider(api_key="fake")
+    anthropic._client = SimpleNamespace(messages=SimpleNamespace(stream=_anthropic_stream))
+    for provider in (openai, gemini, anthropic):
+        await _drain_turn(provider)
+
+    assert "temperature" not in json.dumps(sent, default=str)
+    assert sent["openai"]["reasoning_effort"] == "none"
+    assert "max_tokens" not in sent["openai"]
+    assert sent["anthropic"]["thinking"] == {"type": "disabled"}
+    assert sent["anthropic"]["messages"] == [
+        {"role": "user", "content": "Hello"},
+        {"role": "user", "content": "Lock my card"},
+    ]

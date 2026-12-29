@@ -35,6 +35,20 @@ export class ApiError extends Error {
   }
 }
 
+function readDetail(body: string): string | null {
+  try {
+    const detail = (JSON.parse(body) as { detail?: unknown } | null)?.detail;
+    return typeof detail === "string" && detail ? detail : null;
+  } catch {
+    return null;
+  }
+}
+
+async function toApiError(res: Response): Promise<ApiError> {
+  const body = await res.text().catch(() => "");
+  return new ApiError(res.status, readDetail(body) ?? `${res.status}: ${body || res.statusText}`);
+}
+
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const proxyPath = `/api/ops${path.replace(/^\/api/, "")}`;
   const res = await fetch(proxyPath, {
@@ -46,8 +60,7 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
     cache: "no-store",
   });
   if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new ApiError(res.status, `${res.status}: ${detail || res.statusText}`);
+    throw await toApiError(res);
   }
   return (await res.json()) as T;
 }
@@ -62,8 +75,7 @@ async function fetchAuthJson<T>(init?: RequestInit): Promise<T> {
     cache: "no-store",
   });
   if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new ApiError(res.status, `${res.status}: ${detail || res.statusText}`);
+    throw await toApiError(res);
   }
   return (await res.json()) as T;
 }
@@ -109,7 +121,11 @@ export const api = {
   listEvalRuns: () => fetchJson<{ runs: EvalRunReport[] }>("/api/evals/runs"),
   runEvalSuite: () => fetchJson<EvalRunReport>("/api/evals/run", { method: "POST" }),
   setDrain: (draining: boolean) =>
-    fetchJson<{ draining: boolean; active_calls: number }>("/api/admin/drain", {
+    fetchJson<{
+      draining: boolean;
+      active_calls: number;
+      resumes_in_seconds?: number | null;
+    }>("/api/admin/drain", {
       method: "POST",
       body: JSON.stringify({ draining }),
     }),
@@ -224,6 +240,12 @@ export interface StartCallConfig {
   initialLanguage?: string;
 }
 
+function maskSensitiveText(text: string): string {
+  return text
+    .replace(/\b(?:\d[ -]?){12,18}\d\b/g, "••••")
+    .replace(/\b(cvv2?|cvc2?|security code)(\D{0,12})\d{3,4}/gi, "$1$2•••");
+}
+
 export function useRelaySimulator(
   onCallStarted?: (callSid: string) => void,
   options?: { onAssistantClause?: (clause: string) => void },
@@ -269,15 +291,24 @@ export function useRelaySimulator(
     [],
   );
 
-  const disconnect = useCallback(() => {
-    socketRef.current?.close();
-    socketRef.current = null;
+  const settleReply = useCallback(() => {
     assistantTextRef.current = "";
     spokenBufferRef.current = "";
-    setConnected(false);
     updateStreaming(false);
     updateCanInterrupt(false);
+    setMessages((prev) =>
+      prev.some((message) => message.streaming)
+        ? prev.map((message) => (message.streaming ? { ...message, streaming: false } : message))
+        : prev,
+    );
   }, [updateCanInterrupt, updateStreaming]);
+
+  const disconnect = useCallback(() => {
+    socketRef.current?.close(1000, "caller hung up");
+    socketRef.current = null;
+    setConnected(false);
+    settleReply();
+  }, [settleReply]);
 
   useEffect(() => () => disconnect(), [disconnect]);
 
@@ -412,10 +443,7 @@ export function useRelaySimulator(
           }
           const rawHandoff = String(payload.handoffData ?? "{}");
           setHandoffData(rawHandoff);
-          spokenBufferRef.current = "";
-          assistantTextRef.current = "";
-          updateStreaming(false);
-          updateCanInterrupt(false);
+          settleReply();
           setMessages((prev) => [
             ...prev,
             {
@@ -425,6 +453,7 @@ export function useRelaySimulator(
               handoffData: rawHandoff,
             },
           ]);
+          ws.close(1000, "session ended");
         }
       };
 
@@ -436,11 +465,10 @@ export function useRelaySimulator(
       ws.onclose = () => {
         if (socketRef.current !== ws) return;
         setConnected(false);
-        updateStreaming(false);
-        updateCanInterrupt(false);
+        settleReply();
       };
     },
-    [disconnect, onCallStarted, pushFrame, updateCanInterrupt, updateStreaming],
+    [disconnect, onCallStarted, pushFrame, settleReply, updateCanInterrupt, updateStreaming],
   );
 
   const sendPrompt = useCallback(
@@ -453,7 +481,8 @@ export function useRelaySimulator(
       updateCanInterrupt(false);
       const payload = { type: "prompt", voicePrompt: trimmed, lang, last: true };
       socketRef.current.send(JSON.stringify(payload));
-      pushFrame("outbound", "prompt", payload);
+      const shownText = maskSensitiveText(trimmed);
+      pushFrame("outbound", "prompt", { ...payload, voicePrompt: shownText });
       updateStreaming(true);
       setMessages((prev) => {
         const next = [...prev];
@@ -464,7 +493,7 @@ export function useRelaySimulator(
         next.push({
           id: `u_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
           role: "user",
-          text: trimmed,
+          text: shownText,
         });
         return next;
       });
@@ -504,7 +533,8 @@ export function useRelaySimulator(
       updateCanInterrupt(false);
       const payload = { type: "dtmf", digit };
       socketRef.current.send(JSON.stringify(payload));
-      pushFrame("outbound", "dtmf", payload);
+      const shownDigit = /\d/.test(digit) ? "•" : digit;
+      pushFrame("outbound", "dtmf", { ...payload, digit: shownDigit });
       setMessages((prev) => {
         const next = [...prev];
         const tail = next[next.length - 1];
@@ -512,9 +542,9 @@ export function useRelaySimulator(
           next[next.length - 1] = { ...tail, streaming: false, interrupted: true };
         }
         next.push({
-          id: `d_${Date.now()}_${digit}_${Math.random().toString(16).slice(2, 6)}`,
+          id: `d_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
           role: "user",
-          text: `[DTMF ${digit}]`,
+          text: `[DTMF ${shownDigit}]`,
         });
         return next;
       });

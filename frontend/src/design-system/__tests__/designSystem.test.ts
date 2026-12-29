@@ -21,42 +21,68 @@ function contrastRatio(fg: string, bg: string): number {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
-function resolveColor(ref: string): string {
-  const match = /^\{primitive\.color\.([^}]+)\}$/.exec(ref);
-  if (!match) return ref;
-  const entry = (tokens.primitive.color as Record<string, unknown>)[match[1]];
-  if (entry && typeof entry === "object" && "$value" in entry) {
-    return String((entry as { $value: string }).$value);
-  }
-  throw new Error(`Unresolved token reference: ${ref}`);
+interface ColorValue {
+  colorSpace: string;
+  components: number[];
+  alpha?: number;
+  hex: string;
 }
 
-function toCssRef(value: string): string {
-  const match = /^\{primitive\.color\.([^}]+)\}$/.exec(value);
-  if (match) return `var(--p-${match[1]})`;
-  const radiusMatch = /^\{primitive\.radius\.([^}]+)\}$/.exec(value);
-  if (radiusMatch) {
-    const radiusEntry = (tokens.primitive.radius as Record<string, unknown>)[radiusMatch[1]];
-    if (radiusEntry && typeof radiusEntry === "object" && "$value" in radiusEntry) {
-      return String((radiusEntry as { $value: string }).$value);
+const primitiveColors = tokens.primitive.color as unknown as Record<string, { $value: ColorValue }>;
+const primitiveRadii = tokens.primitive.radius as unknown as Record<
+  string,
+  { $value: { value: number; unit: string } }
+>;
+
+function resolveColor(ref: string): string {
+  const name = /^\{primitive\.color\.([^}]+)\}$/.exec(ref)?.[1] ?? "";
+  const entry = primitiveColors[name];
+  if (!entry) throw new Error(`Unresolved token reference: ${ref}`);
+  return entry.$value.hex;
+}
+
+function toHex(value: string): string {
+  return value.startsWith("#") ? value : resolveColor(value);
+}
+
+function oklchCss({ components: [l, c, h] }: ColorValue): string {
+  return `oklch(${l.toFixed(4)} ${c.toFixed(4)} ${h.toFixed(2)})`;
+}
+
+function radiusCss(name: string): string {
+  const { value, unit } = primitiveRadii[name].$value;
+  return `${value}${unit}`;
+}
+
+function toCssValue(value: string | ColorValue): string {
+  if (typeof value !== "string") {
+    const match = Object.entries(primitiveColors).find(
+      ([name, entry]) => !name.startsWith("$") && oklchCss(entry.$value) === oklchCss(value),
+    );
+    if (!match || match[1].$value.hex !== value.hex || value.alpha === undefined) {
+      throw new Error(`Translucent colour matches no primitive: ${value.hex}`);
     }
+    return `color-mix(in srgb, var(--p-${match[0]}) ${Math.round(value.alpha * 100)}%, transparent)`;
   }
-  return value;
+  const [, group, name] = /^\{(primitive\.color|primitive\.radius|semantic\.light)\.([^}]+)\}$/.exec(value) ?? [];
+  if (group === "primitive.color" && name in primitiveColors) return `var(--p-${name})`;
+  if (group === "primitive.radius" && name in primitiveRadii) return radiusCss(name);
+  if (group === "semantic.light" && name in tokens.semantic.light) return `var(--${name})`;
+  throw new Error(`Unresolved token reference: ${value}`);
 }
 
 describe("Aegis Voice 3-layer DTCG design system", () => {
   it("mirrors all primitive, semantic, and component token values in globals.css", () => {
     for (const [name, entry] of Object.entries(tokens.primitive.color)) {
       if (name.startsWith("$")) continue;
-      const val = (entry as { $value: string }).$value;
-      const oklch = (entry as { $extensions: { oklch: string } }).$extensions.oklch;
-      expect(globalsCss).toContain(`--p-${name}: ${val};`);
-      expect(globalsCss).toContain(`--p-${name}: ${oklch};`);
+      const { $value } = entry as { $value: ColorValue };
+      expect($value.colorSpace).toBe("oklch");
+      expect(globalsCss).toContain(`--p-${name}: ${$value.hex};`);
+      expect(globalsCss).toContain(`--p-${name}: ${oklchCss($value)};`);
     }
-    for (const [name, entry] of Object.entries(tokens.primitive.radius)) {
+    for (const name of Object.keys(tokens.primitive.radius)) {
       if (name.startsWith("$")) continue;
-      const val = (entry as { $value: string }).$value;
-      expect(globalsCss).toContain(`--ops-radius-${name}: ${val};`);
+      expect(globalsCss).toContain(`--ops-radius-${name}: ${radiusCss(name)};`);
     }
     for (const group of [
       tokens.semantic.light,
@@ -67,7 +93,7 @@ describe("Aegis Voice 3-layer DTCG design system", () => {
     ]) {
       for (const [name, entry] of Object.entries(group)) {
         if (name.startsWith("$")) continue;
-        const cssVal = toCssRef((entry as { $value: string }).$value);
+        const cssVal = toCssValue((entry as { $value: string | ColorValue }).$value);
         expect(globalsCss, `--${name}`).toContain(`--${name}: ${cssVal};`);
       }
     }
@@ -117,7 +143,7 @@ describe("Aegis Voice 3-layer DTCG design system", () => {
   it("passes WCAG 2.2 AA (>=4.5:1) for light and dark text tokens including active states", () => {
     const l = tokens.semantic.light;
     const d = tokens.semantic.dark;
-    const white = tokens.primitive.color["slate-0"].$value;
+    const white = tokens.primitive.color["slate-0"].$value.hex;
     const pairs: Array<[string, string, string]> = [
       ["light primary/surface", l["text-primary"].$value, l["bg-surface"].$value],
       ["light secondary/surface", l["text-secondary"].$value, l["bg-surface"].$value],
@@ -141,7 +167,7 @@ describe("Aegis Voice 3-layer DTCG design system", () => {
       ["dark danger-active", d["danger-active-text"].$value, d["danger-active-bg"].$value],
     ];
     for (const [label, fg, bg] of pairs) {
-      expect(contrastRatio(resolveColor(fg), resolveColor(bg)), label).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(toHex(fg), toHex(bg)), label).toBeGreaterThanOrEqual(4.5);
     }
   });
 
@@ -165,7 +191,7 @@ describe("Aegis Voice 3-layer DTCG design system", () => {
       ["dark accent-border-control/tint", d["accent-border-control"].$value, d["accent-tint"].$value],
     ];
     for (const [label, fg, bg] of pairs) {
-      expect(contrastRatio(resolveColor(fg), resolveColor(bg)), label).toBeGreaterThanOrEqual(3.0);
+      expect(contrastRatio(toHex(fg), toHex(bg)), label).toBeGreaterThanOrEqual(3.0);
     }
   });
 
@@ -174,7 +200,7 @@ describe("Aegis Voice 3-layer DTCG design system", () => {
     const lh = tokens.semantic.highContrast.light;
     const d = tokens.semantic.dark;
     const dh = tokens.semantic.highContrast.dark;
-    const white = tokens.primitive.color["slate-0"].$value;
+    const white = tokens.primitive.color["slate-0"].$value.hex;
     const pairs: Array<[string, string, string]> = [
       ["light HC secondary/surface", lh["text-secondary"].$value, l["bg-surface"].$value],
       ["light HC muted/rail", lh["text-muted"].$value, l["bg-rail"].$value],
@@ -196,7 +222,7 @@ describe("Aegis Voice 3-layer DTCG design system", () => {
       ["dark HC danger-active", d["danger-active-text"].$value, d["danger-active-bg"].$value],
     ];
     for (const [label, fg, bg] of pairs) {
-      expect(contrastRatio(resolveColor(fg), resolveColor(bg)), label).toBeGreaterThanOrEqual(7.0);
+      expect(contrastRatio(toHex(fg), toHex(bg)), label).toBeGreaterThanOrEqual(7.0);
     }
   });
 });

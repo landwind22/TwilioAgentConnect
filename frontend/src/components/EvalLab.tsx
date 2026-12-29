@@ -11,6 +11,7 @@ interface EvalLabProps {
   running: boolean;
   loadingScenarios?: boolean;
   onRunSuite: () => void;
+  onRetryScenarios?: () => void;
 }
 
 function ResultBadge({ result }: { result: EvalScenarioResult | undefined }) {
@@ -72,6 +73,7 @@ export const EvalLab = memo(function EvalLab({
   running,
   loadingScenarios = false,
   onRunSuite,
+  onRetryScenarios,
 }: EvalLabProps) {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -194,9 +196,20 @@ export const EvalLab = memo(function EvalLab({
             ))}
           </div>
         ) : scenarios.length === 0 ? (
-          <div className="ops-card p-6 text-[13px]" style={{ color: "var(--text-secondary)" }}>
-            No golden evaluation scenarios loaded yet. Confirm backend availability and click{" "}
-            <strong>Run Full Eval Suite</strong>.
+          <div
+            className="ops-card space-y-3 p-6 text-[13px]"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            <p>No golden evaluation scenarios loaded. Confirm backend availability and retry.</p>
+            {onRetryScenarios && (
+              <button
+                type="button"
+                onClick={onRetryScenarios}
+                className="ops-transition ops-touch-target ops-btn-secondary rounded-[6px] px-3 py-1.5 text-[13px] font-medium"
+              >
+                Retry loading scenarios
+              </button>
+            )}
           </div>
         ) : (
           <>

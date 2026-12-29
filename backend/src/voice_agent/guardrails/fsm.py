@@ -4,6 +4,9 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from voice_agent import speech
+from voice_agent.speech import Phrase
+
 HIGH_VALUE_DISPUTE_THRESHOLD_USD = 2500.0
 ACCOUNT_TAKEOVER_RISK_THRESHOLD = 85
 
@@ -51,6 +54,7 @@ class PolicyDecision(BaseModel):
     allowed: bool
     code: str
     reason: str
+    spoken: Phrase = speech.SILENT
     requires_handoff: bool = False
 
 
@@ -96,6 +100,7 @@ class GuardrailEngine:
                 allowed=False,
                 code="INVALID_STAGE",
                 reason="Verification is unavailable during handoff or after call closure.",
+                spoken=speech.TRANSFER_UNDERWAY,
                 requires_handoff=self.state.stage == CallStage.HANDOFF_REQUESTED,
             )
 
@@ -124,6 +129,7 @@ class GuardrailEngine:
                     "Maximum verification attempts reached. "
                     "Transferring caller to a fraud specialist."
                 ),
+                spoken=speech.VERIFICATION_LOCKOUT,
                 requires_handoff=True,
             )
 
@@ -132,6 +138,7 @@ class GuardrailEngine:
             allowed=False,
             code="VERIFICATION_FAILED",
             reason=f"That code did not match. You have {remaining} attempt(s) remaining.",
+            spoken=speech.CODE_MISMATCH.bind(remaining=remaining),
         )
 
     def authorize_tool(
@@ -154,6 +161,7 @@ class GuardrailEngine:
                 allowed=False,
                 code="POLICY_DENIED",
                 reason="Recorded-call disclosure must be delivered before accessing account tools.",
+                spoken=speech.NEEDS_DISCLOSURE,
             )
 
         if not self.state.identity_verified:
@@ -164,6 +172,7 @@ class GuardrailEngine:
                     f"Blocked {tool_name}: caller identity has not been verified. "
                     "Prompt the caller for their 4-digit PIN via keypad first."
                 ),
+                spoken=speech.NEEDS_PIN,
             )
 
         if self.state.stage in (
@@ -175,6 +184,7 @@ class GuardrailEngine:
                 allowed=False,
                 code="POLICY_DENIED",
                 reason=f"Blocked {tool_name}: call is in stage {self.state.stage.value}.",
+                spoken=speech.TRANSFER_UNDERWAY,
                 requires_handoff=self.state.stage == CallStage.HANDOFF_REQUESTED,
             )
 
@@ -189,6 +199,7 @@ class GuardrailEngine:
                     allowed=False,
                     code="POLICY_DENIED",
                     reason="Dispute amount must be a positive finite dollar value.",
+                    spoken=speech.INVALID_AMOUNT,
                 )
             if amount > HIGH_VALUE_DISPUTE_THRESHOLD_USD:
                 self.request_handoff(
@@ -202,6 +213,9 @@ class GuardrailEngine:
                         f"Dispute amount ${amount:,.2f} exceeds the "
                         f"${HIGH_VALUE_DISPUTE_THRESHOLD_USD:,.0f} automated limit. "
                         "Warm handoff to a senior fraud specialist is required."
+                    ),
+                    spoken=speech.OVER_LIMIT.bind(
+                        amount=f"{amount:,.2f}", limit=f"{HIGH_VALUE_DISPUTE_THRESHOLD_USD:,.0f}"
                     ),
                     requires_handoff=True,
                 )
@@ -218,6 +232,7 @@ class GuardrailEngine:
                 allowed=False,
                 code="ESCALATION_REQUIRED",
                 reason="Elevated account risk requires a specialist to finalize this action.",
+                spoken=speech.RISK_REVIEW,
                 requires_handoff=True,
             )
 

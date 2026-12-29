@@ -13,6 +13,13 @@ interface HandoffDeskProps {
   onResolve: (handoffId: string) => void;
 }
 
+const DIAL_STATUS_TEXT: Record<NonNullable<HandoffRecord["dial_status"]>, string> = {
+  manual_join_required: "Join this conference yourself. No specialist phone is configured.",
+  specialist_dial_configured: "The specialist phone is called when a handoff is claimed.",
+  specialist_dialing: "Calling the specialist phone now.",
+  specialist_dial_failed: "The specialist phone could not be called. Join this conference yourself.",
+};
+
 function statusTone(status: HandoffRecord["status"]): BadgeTone {
   if (status === "QUEUED") return "warn";
   if (status === "CLAIMED") return "accent";
@@ -158,7 +165,6 @@ export const HandoffDesk = memo(function HandoffDesk({
                         style={{ color: "var(--text-primary)" }}
                       >
                         Conference Room: {activeRoom}
-                        {active.dial_status ? ` · ${active.dial_status}` : ""}
                       </p>
                       <button
                         type="button"
@@ -174,6 +180,11 @@ export const HandoffDesk = memo(function HandoffDesk({
                         <span>{copiedId === activeRoom ? "Copied" : "Copy Room"}</span>
                       </button>
                     </div>
+                    {active.dial_status && (
+                      <p className="text-[12px]" style={{ color: "var(--text-secondary)" }}>
+                        {DIAL_STATUS_TEXT[active.dial_status]}
+                      </p>
+                    )}
                     {copyError && (
                       <div role="alert" className="ops-alert ops-alert-danger rounded-[6px]">
                         {copyError}

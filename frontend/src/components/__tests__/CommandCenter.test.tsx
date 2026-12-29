@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CallRoster } from "@/components/CallRoster";
 import { CallSimulator } from "@/components/CallSimulator";
 import { ContextInspector } from "@/components/ContextInspector";
@@ -10,6 +10,7 @@ import { LatencyWaterfall } from "@/components/LatencyWaterfall";
 import { OpsSlaBar } from "@/components/OpsSlaBar";
 import { TopBar } from "@/components/TopBar";
 import { TranscriptStream } from "@/components/TranscriptStream";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import CommandCenterPage from "@/app/page";
 import type { CallDetail, EvalRunReport, EvalScenarioMeta, HandoffRecord } from "@/lib/types";
 
@@ -231,7 +232,7 @@ describe("Aegis Voice Command Center components", () => {
           stt_provider: "deepgram",
           stt_fallback_provider: "google",
           tts_provider: "elevenlabs",
-          tts_voice: "Jessica-flash_v2_5",
+          tts_voice: "UgBBYS2sOqTuMpoF3BR0-flash_v2_5",
           llm_provider: "mock",
           hot_state_backend: "in_memory",
           durable_backend: "sqlite",
@@ -343,9 +344,8 @@ describe("Aegis Voice Command Center components", () => {
         onResolve={vi.fn()}
       />,
     );
-    expect(
-      screen.getByText(/Conference Room: aegis-handoff-HO-TEST1234 · manual_join_required/),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Conference Room: aegis-handoff-HO-TEST1234")).toBeInTheDocument();
+    expect(screen.getByText(/join this conference yourself/i)).toBeInTheDocument();
   });
 
   it("keeps Interrupt disabled while waiting for first token and enables once token arrives", async () => {
@@ -418,7 +418,7 @@ describe("Aegis Voice Command Center components", () => {
           stt_provider: "deepgram",
           stt_fallback_provider: "google",
           tts_provider: "elevenlabs",
-          tts_voice: "Jessica-flash_v2_5",
+          tts_voice: "UgBBYS2sOqTuMpoF3BR0-flash_v2_5",
           llm_provider: "mock",
           hot_state_backend: "in_memory",
           durable_backend: "sqlite",
@@ -690,7 +690,7 @@ describe("Aegis Voice Command Center components", () => {
             stt_provider: "deepgram",
             stt_fallback_provider: "google",
             tts_provider: "elevenlabs",
-            tts_voice: "Jessica-flash_v2_5",
+            tts_voice: "UgBBYS2sOqTuMpoF3BR0-flash_v2_5",
             llm_provider: "mock",
             hot_state_backend: "in_memory",
             durable_backend: "sqlite",
@@ -820,7 +820,7 @@ describe("Aegis Voice Command Center components", () => {
           stt_provider: "deepgram",
           stt_fallback_provider: "google",
           tts_provider: "elevenlabs",
-          tts_voice: "Jessica-flash_v2_5",
+          tts_voice: "UgBBYS2sOqTuMpoF3BR0-flash_v2_5",
           languages: ["en-US", "es-US", "fr-FR"],
         }),
         { status: 200 },
@@ -839,7 +839,7 @@ describe("Aegis Voice Command Center components", () => {
             stt_provider: "deepgram",
             stt_fallback_provider: "google",
             tts_provider: "elevenlabs",
-            tts_voice: "Jessica-flash_v2_5",
+            tts_voice: "UgBBYS2sOqTuMpoF3BR0-flash_v2_5",
             llm_provider: "mock",
             hot_state_backend: "in_memory",
             durable_backend: "sqlite",
@@ -1183,7 +1183,7 @@ describe("Aegis Voice Command Center components", () => {
             stt_provider: "deepgram",
             stt_fallback_provider: "google",
             tts_provider: "elevenlabs",
-            tts_voice: "Jessica-flash_v2_5",
+            tts_voice: "UgBBYS2sOqTuMpoF3BR0-flash_v2_5",
             llm_provider: "mock",
             hot_state_backend: "in_memory",
             durable_backend: "sqlite",
@@ -1365,5 +1365,277 @@ describe("Aegis Voice Command Center components", () => {
       />,
     );
     expect(screen.getByText("Showing run eval_new_999")).toBeInTheDocument();
+  });
+});
+
+const SECOND_CALL: CallDetail = { ...MOCK_CALL, call_sid: "CA_UI_2", customer_name: "David Chen" };
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+const stalled = () => new Promise<Response>(() => {});
+
+function stubConsole(route: (url: string) => Response | Promise<Response> | undefined = () => undefined) {
+  class IdleSocket {
+    close = vi.fn();
+  }
+  vi.stubGlobal("WebSocket", IdleSocket);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const custom = route(url);
+      if (custom) return custom;
+      if (url === "/api/ops-auth") return json({ authenticated: true, auth_required: false });
+      if (url === "/api/ops/system/status") {
+        return json({ draining: false, ttft_budget_ms: 500, ttft_warn_ms: 700 });
+      }
+      if (url === "/api/ops/calls") return json({ calls: [MOCK_CALL, SECOND_CALL] });
+      if (url === "/api/ops/calls/CA_UI_1") return json(MOCK_CALL);
+      if (url === "/api/ops/handoffs") return json({ handoffs: [] });
+      if (url === "/api/ops/evals/scenarios") return json({ scenarios: [MOCK_SCENARIO] });
+      if (url === "/api/ops/evals/runs") return json({ runs: [] });
+      return json({ ticket: "tok", expires_in: 30 });
+    }),
+  );
+}
+
+function stubRelaySocket() {
+  const sent: Array<Record<string, unknown>> = [];
+  const close = vi.fn();
+  const sockets: RelaySocket[] = [];
+  class RelaySocket {
+    static OPEN = 1;
+    readyState = 1;
+    onopen: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    send = (raw: string) => {
+      sent.push(JSON.parse(raw) as Record<string, unknown>);
+    };
+    close = close;
+    constructor() {
+      sockets.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+  }
+  vi.stubGlobal("WebSocket", RelaySocket);
+  const receive = (frame: Record<string, unknown>) =>
+    act(() => sockets.at(-1)?.onmessage?.({ data: JSON.stringify(frame) }));
+  return { sent, close, receive };
+}
+
+async function startSimulatedCall() {
+  render(<CallSimulator onCallStarted={vi.fn()} />);
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /^start call$/i }));
+  });
+}
+
+async function confirmForceHandoff() {
+  await act(async () => {
+    render(<CommandCenterPage />);
+  });
+  fireEvent.click(await screen.findByRole("button", { name: /force handoff/i }));
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Handoff" }));
+  });
+}
+
+describe("Operator console never shows wrong or stale state", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("closes the handoff dialog once the request succeeds, even if the follow-up reads stall", async () => {
+    let handedOff = false;
+    stubConsole((url) => {
+      if (url.endsWith("/force-handoff")) {
+        handedOff = true;
+        return json({ call_sid: "CA_UI_1", handoff_triggered: true });
+      }
+      return handedOff && url.startsWith("/api/ops/") ? stalled() : undefined;
+    });
+    await confirmForceHandoff();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /force handoff/i })).toBeEnabled();
+  });
+
+  it("shows the server's explanation, not raw JSON, when the handoff is refused", async () => {
+    let refused = false;
+    stubConsole((url) => {
+      if (url.endsWith("/force-handoff")) {
+        refused = true;
+        return json({ detail: "Call ended before the handoff was delivered." }, 404);
+      }
+      return refused && url === "/api/ops/calls/CA_UI_1"
+        ? json({ ...MOCK_CALL, status: "CLOSED" })
+        : undefined;
+    });
+    await confirmForceHandoff();
+    expect(screen.queryByRole("button", { name: /force handoff/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Call ended before the handoff was delivered.");
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/detail|404/);
+  });
+
+  it("disables inspector copy buttons while a different call is loading", async () => {
+    stubConsole((url) => (url === "/api/ops/calls/CA_UI_2" ? stalled() : undefined));
+    await act(async () => {
+      render(<CommandCenterPage />);
+    });
+    fireEvent.click(await screen.findByRole("tab", { name: /wire frames/i }));
+    expect(screen.getByRole("button", { name: /copy dtmf frame json/i })).toBeEnabled();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /David Chen/i }));
+    });
+    expect(screen.getByRole("button", { name: /copy dtmf frame json/i })).toBeDisabled();
+  });
+
+  it("announces every copy and ignores one that completes after the call changed", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const { rerender } = render(<ContextInspector call={MOCK_CALL} />);
+    fireEvent.click(screen.getByRole("tab", { name: /wire frames/i }));
+    const copy = () => screen.getByRole("button", { name: /copy dtmf frame json/i });
+    const announced = () => screen.getByText(/frame JSON copied/).textContent;
+
+    await act(async () => {
+      fireEvent.click(copy());
+    });
+    const first = announced();
+    await act(async () => {
+      fireEvent.click(copy());
+    });
+    expect(announced()).not.toBe(first);
+
+    for (const settle of ["resolve", "reject"] as const) {
+      let finish = () => {};
+      writeText.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            finish = settle === "resolve" ? () => resolve() : () => reject(new Error("denied"));
+          }),
+      );
+      fireEvent.click(copy());
+      rerender(<ContextInspector call={{ ...SECOND_CALL, call_sid: `CA_${settle}` }} />);
+      await act(async () => {
+        finish();
+      });
+      expect(screen.queryByText(/frame JSON copied|Could not copy/)).not.toBeInTheDocument();
+      expect(screen.queryByText("Copied")).not.toBeInTheDocument();
+    }
+  });
+
+  it("dismisses a dialog only when the press starts and ends on the backdrop", () => {
+    const onCancel = vi.fn();
+    render(
+      <ConfirmDialog
+        open
+        title="Force warm handoff?"
+        description="Request a transfer."
+        confirmLabel="Confirm"
+        onConfirm={vi.fn()}
+        onCancel={onCancel}
+      />,
+    );
+    const dialog = screen.getByRole("alertdialog");
+    fireEvent.pointerDown(dialog);
+    fireEvent.pointerUp(screen.getByText("Request a transfer."));
+    fireEvent.click(dialog);
+    expect(onCancel).not.toHaveBeenCalled();
+    fireEvent.pointerDown(dialog);
+    fireEvent.pointerUp(dialog);
+    fireEvent.click(dialog);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("exposes simulator views as tab panels while the mobile tabs are shown", () => {
+    render(<CallSimulator onCallStarted={vi.fn()} />);
+    for (const tab of screen.getAllByRole("tab")) {
+      const panel = document.getElementById(tab.getAttribute("aria-controls") ?? "");
+      expect(panel).toHaveAttribute("role", "tabpanel");
+      expect(panel).toHaveAttribute("aria-labelledby", tab.id);
+    }
+  });
+
+  it("keeps landmark semantics for the simulator panels on desktop", () => {
+    vi.stubGlobal("matchMedia", () => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    render(<CallSimulator onCallStarted={vi.fn()} />);
+    expect(screen.queryByRole("tabpanel")).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Simulated conversation" })).toBeInTheDocument();
+    expect(screen.getByRole("complementary", { name: "Live protocol frames" })).toBeInTheDocument();
+  });
+
+  it("offers a retry when the evaluation catalog fails to load", async () => {
+    let attempts = 0;
+    stubConsole((url) => {
+      if (url !== "/api/ops/evals/scenarios") return undefined;
+      attempts += 1;
+      return attempts === 1 ? json({ detail: "boom" }, 500) : undefined;
+    });
+    await act(async () => {
+      render(<CommandCenterPage />);
+    });
+    fireEvent.click(screen.getAllByRole("button", { name: /eval lab/i })[0]);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry loading scenarios" }));
+    });
+    expect(screen.getByRole("table")).toHaveTextContent("Verified card freeze happy path");
+  });
+
+  it("masks PIN digits and card data on screen while sending the real values", async () => {
+    const { sent } = stubRelaySocket();
+    await startSimulatedCall();
+    fireEvent.click(screen.getByRole("button", { name: "DTMF 4" }));
+    fireEvent.click(screen.getByRole("button", { name: "DTMF #" }));
+    fireEvent.click(screen.getByRole("button", { name: /Send prompt: My card is/ }));
+
+    expect(sent).toContainEqual({ type: "dtmf", digit: "4" });
+    expect(sent.find((f) => f.type === "prompt")?.voicePrompt).toContain("4111 1111 1111 1111");
+
+    const log = screen.getByRole("log");
+    expect(log).toHaveTextContent("[DTMF •]");
+    expect(log).toHaveTextContent("[DTMF #]");
+    const frames = screen.getByLabelText("Live protocol frames");
+    expect(frames).toHaveTextContent('"digit": "#"');
+    for (const surface of [log, frames]) {
+      expect(surface).not.toHaveTextContent(/DTMF 4|"digit": "4"|4111|739/);
+    }
+  });
+
+  it("offers quick prompts in the selected voice language and sends it as lang", async () => {
+    const { sent } = stubRelaySocket();
+    await startSimulatedCall();
+    for (const [lang, phrase] of [
+      ["es-US", "Por favor, congela mi tarjeta ahora"],
+      ["fr-FR", "Bloquez ma carte maintenant, s'il vous plaît"],
+    ]) {
+      fireEvent.change(screen.getByLabelText("Voice language"), { target: { value: lang } });
+      const button = screen.getByRole("button", { name: phrase });
+      expect(button).toHaveAttribute("lang", lang);
+      fireEvent.click(button);
+      expect(sent).toContainEqual({ type: "prompt", voicePrompt: phrase, lang, last: true });
+    }
+  });
+
+  it("finishes the last reply when the relay ends the session with a transfer", async () => {
+    const { receive } = stubRelaySocket();
+    await startSimulatedCall();
+    receive({ type: "text", token: "Connecting you now.", last: false });
+    receive({ type: "end", handoffData: '{"handoff_id":"HO-1"}' });
+    expect(screen.getByRole("log")).toHaveTextContent("Connecting you now.");
+    expect(screen.getByRole("log")).not.toHaveTextContent(/streaming/i);
+  });
+
+  it("closes the relay socket as a normal caller hang-up on End", async () => {
+    const { close, receive } = stubRelaySocket();
+    await startSimulatedCall();
+    receive({ type: "text", token: "Your card is ", last: false });
+    expect(screen.getByRole("log")).toHaveTextContent(/streaming/i);
+    fireEvent.click(screen.getByRole("button", { name: /^end$/i }));
+    expect(close).toHaveBeenCalledWith(1000, "caller hung up");
+    expect(screen.getByRole("log")).not.toHaveTextContent(/streaming/i);
   });
 });

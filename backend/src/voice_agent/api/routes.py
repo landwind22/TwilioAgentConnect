@@ -1,3 +1,4 @@
+import asyncio
 import secrets
 from typing import Any
 
@@ -6,9 +7,12 @@ from pydantic import BaseModel
 
 from voice_agent.evals.runner import compute_percentile, run_eval_suite
 from voice_agent.evals.scenarios import GOLDEN_SCENARIOS
+from voice_agent.handoff.manager import conference_room
 from voice_agent.intelligence import analyze_call
 from voice_agent.security.twilio_auth import verify_operator_api_key
-from voice_agent.tac_bridge import SUPPORTED_LANGUAGES
+from voice_agent.speech import SUPPORTED_LANGUAGES
+
+CALL_LIST_LIMIT = 200
 
 router = APIRouter(prefix="/api", dependencies=[Depends(verify_operator_api_key)])
 
@@ -102,7 +106,9 @@ async def get_twiml_preview(request: Request) -> dict[str, Any]:
 
 @router.get("/calls")
 async def list_calls(request: Request, status_filter: str | None = None) -> dict[str, Any]:
-    calls = await request.app.state.durable.list_calls(status_filter=status_filter)
+    calls = await request.app.state.durable.list_calls(
+        status_filter=status_filter, limit=CALL_LIST_LIMIT
+    )
     return {"calls": calls}
 
 
@@ -138,24 +144,13 @@ async def force_handoff(call_sid: str, request: Request) -> dict[str, Any]:
     return {"call_sid": call_sid, "handoff_triggered": True}
 
 
-def _handoff_dial_status(request: Request) -> str:
-    settings = request.app.state.settings
-    if (
-        settings.twilio_configured
-        and settings.twilio_phone_number
-        and settings.twilio_specialist_phone
-    ):
-        return "specialist_dial_configured"
-    return "manual_join_required"
-
-
 @router.get("/handoffs")
 async def list_handoffs(request: Request) -> dict[str, Any]:
     handoffs = await request.app.state.durable.list_handoffs()
-    dial_status = _handoff_dial_status(request)
+    dial_status = request.app.state.specialist_dialer.status
     for item in handoffs:
         if item.get("status") == "CLAIMED":
-            item["conference_room"] = f"aegis-handoff-{item['handoff_id']}"
+            item["conference_room"] = conference_room(item["handoff_id"])
             item["dial_status"] = dial_status
     return {"handoffs": handoffs}
 
@@ -179,8 +174,8 @@ async def claim_handoff(
                 detail="Handoff is no longer in QUEUED status.",
             )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Handoff not found.")
-    updated["conference_room"] = f"aegis-handoff-{handoff_id}"
-    updated["dial_status"] = _handoff_dial_status(request)
+    updated["conference_room"] = conference_room(handoff_id)
+    updated["dial_status"] = await request.app.state.specialist_dialer.dial(handoff_id)
     await request.app.state.ops_bus.publish("handoff_updated", updated)
     return updated
 
@@ -224,7 +219,13 @@ async def list_eval_scenarios() -> dict[str, Any]:
 
 @router.post("/evals/run")
 async def trigger_eval_run(request: Request) -> dict[str, Any]:
-    report = await run_eval_suite()
+    running: asyncio.Lock = request.app.state.eval_run_lock
+    if running.locked():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="An evaluation run is already in progress."
+        )
+    async with running:
+        report = await run_eval_suite()
     await request.app.state.durable.save_eval_run(report)
     await request.app.state.ops_bus.publish(
         "eval_completed",
@@ -248,13 +249,22 @@ async def create_ops_ws_ticket(request: Request) -> dict[str, Any]:
 
 @router.post("/admin/drain")
 async def set_drain_state(body: DrainRequest, request: Request) -> dict[str, Any]:
-    drain = request.app.state.drain
-    if body.draining:
+    state = request.app.state
+    drain = state.drain
+
+    def _drain_state() -> dict[str, Any]:
+        return {"draining": drain.is_draining, "active_calls": drain.active_count}
+
+    async def _publish() -> None:
+        await state.ops_bus.publish("drain_changed", _drain_state())
+
+    resumes_in_seconds: int | None = None
+    if not body.draining:
+        drain.cancel_drain()
+    elif state.settings.twilio_configured:
         drain.start_drain()
     else:
-        drain.cancel_drain()
-    await request.app.state.ops_bus.publish(
-        "drain_changed",
-        {"draining": drain.is_draining, "active_calls": drain.active_count},
-    )
-    return {"draining": drain.is_draining, "active_calls": drain.active_count}
+        resumes_in_seconds = state.settings.demo_drain_resume_seconds
+        drain.start_temporary_drain(resumes_in_seconds, _publish)
+    await _publish()
+    return {**_drain_state(), "resumes_in_seconds": resumes_in_seconds}

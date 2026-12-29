@@ -9,6 +9,7 @@ source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
     { name = "asyncpg" },
+    { name = "httpx" },
     { name = "pydantic-settings" },
     { name = "redis" },
     { name = "structlog" },
@@ -24,7 +25,6 @@ llms = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -34,10 +34,11 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.20.0" },
-    { name = "anthropic", marker = "extra == 'llms'", specifier = ">=0.40.0" },
+    { name = "anthropic", marker = "extra == 'llms'", specifier = ">=2.25.0" },
     { name = "asyncpg", specifier = ">=0.30.0" },
-    { name = "google-genai", marker = "extra == 'llms'", specifier = ">=1.0.0" },
-    { name = "openai", marker = "extra == 'llms'", specifier = ">=1.55.0" },
+    { name = "google-genai", marker = "extra == 'llms'", specifier = ">=3.12.0" },
+    { name = "httpx", specifier = ">=0.27.0" },
+    { name = "openai", marker = "extra == 'llms'", specifier = ">=3.76.0" },
     { name = "pydantic-settings", specifier = ">=2.6.0" },
     { name = "redis", specifier = ">=5.2.0" },
     { name = "structlog", specifier = ">=24.4.0" },
@@ -47,7 +48,6 @@ provides-extras = ["llms"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = ">=0.27.0" },
     { name = "mypy", specifier = ">=1.13.0" },
     { name = "pytest", specifier = ">=8.3.0" },
     { name = "pytest-asyncio", specifier = ">=0.24.0" },

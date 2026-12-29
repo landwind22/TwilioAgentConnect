@@ -30,6 +30,8 @@ class HotStateStore(Protocol):
 
     async def list_active_call_sids(self) -> list[str]: ...
 
+    async def ping(self) -> None: ...
+
     async def close(self) -> None: ...
 
 
@@ -90,6 +92,9 @@ class InMemoryHotStateStore:
         self._evict_expired()
         return sorted(self._sessions.keys())
 
+    async def ping(self) -> None:
+        return None
+
     async def close(self) -> None:
         self._sessions.clear()
         self._rate_limits.clear()
@@ -142,6 +147,9 @@ class RedisHotStateStore:
         async for key in self._client.scan_iter(match=f"{self.SESSION_PREFIX}*"):
             results.append(str(key)[prefix_len:])
         return sorted(results)
+
+    async def ping(self) -> None:
+        await self._client.ping()
 
     async def close(self) -> None:
         await self._client.aclose()

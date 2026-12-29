@@ -25,6 +25,7 @@ export function ModalDialog({
 }: ModalDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const pointerDownOnBackdropRef = useRef(false);
+  const pointerUpOnBackdropRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
@@ -84,11 +85,18 @@ export function ModalDialog({
       }}
       onPointerDown={(event) => {
         pointerDownOnBackdropRef.current = event.target === dialogRef.current;
+        pointerUpOnBackdropRef.current = false;
+      }}
+      onPointerUp={(event) => {
+        pointerUpOnBackdropRef.current = event.target === dialogRef.current;
       }}
       onClick={(event) => {
         const clickedBackdrop =
-          pointerDownOnBackdropRef.current && event.target === dialogRef.current;
+          pointerDownOnBackdropRef.current &&
+          pointerUpOnBackdropRef.current &&
+          event.target === dialogRef.current;
         pointerDownOnBackdropRef.current = false;
+        pointerUpOnBackdropRef.current = false;
         if (clickedBackdrop && !busy) onClose();
       }}
     >

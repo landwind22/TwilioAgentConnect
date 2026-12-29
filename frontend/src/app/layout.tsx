@@ -2,8 +2,8 @@ import type { Metadata, Viewport } from "next";
 import tokens from "@/design-system/tokens.json";
 import "./globals.css";
 
-const LIGHT_CANVAS = tokens.primitive.color["slate-50"].$value;
-const DARK_CANVAS = tokens.primitive.color["slate-950"].$value;
+const LIGHT_CANVAS = tokens.primitive.color["slate-50"].$value.hex;
+const DARK_CANVAS = tokens.primitive.color["slate-950"].$value.hex;
 
 export const metadata: Metadata = {
   title: "Aegis Voice — Twilio Agent Connect Command Center",

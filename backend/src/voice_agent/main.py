@@ -15,15 +15,18 @@ import structlog
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
+from starlette.datastructures import FormData
+from structlog.typing import EventDict, Processor, WrappedLogger
 
 from voice_agent.api.routes import router as api_router
 from voice_agent.config import Settings
-from voice_agent.guardrails.fsm import GuardrailState
 from voice_agent.handoff.manager import HandoffManager
 from voice_agent.llm.provider import create_llm_provider
 from voice_agent.memory.conversation_memory import create_memory_client
 from voice_agent.ops.bus import OpsEventBus
 from voice_agent.protocol import (
+    INBOUND_EVENT_TYPES,
     ConfigUpdatedEvent,
     DtmfEvent,
     ErrorEvent,
@@ -34,10 +37,12 @@ from voice_agent.protocol import (
     SetupEvent,
     parse_inbound_event,
 )
-from voice_agent.runtime.drain import DrainController
+from voice_agent.runtime.drain import DrainController, HandoffHandler
+from voice_agent.runtime.lifecycle import CallLifecycle
 from voice_agent.runtime.orchestrator import TurnOrchestrator
 from voice_agent.security.redaction import PIIRedactor
 from voice_agent.security.twilio_auth import verify_twilio_request, verify_twilio_websocket
+from voice_agent.services.specialist_dial import SpecialistDialer
 from voice_agent.services.twilio_trust import CallerTrustService
 from voice_agent.stores.durable import create_durable_store
 from voice_agent.stores.hot_state import create_hot_state_store
@@ -57,12 +62,53 @@ _LOG_LEVELS = {
 }
 
 
-def configure_logging(log_level: str) -> int:
+EMPTY_TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response/>'
+# uvicorn reports a lost connection as 1005, so only 1000 proves that the caller hung up.
+CALLER_HUNG_UP_CLOSE_CODE = 1000
+DEPENDENCY_CHECK_TIMEOUT_SECONDS = 2.0
+HANDOFF_WEBHOOK_BUDGET_SECONDS = 4.0
+_CALL_SID_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
+
+
+def _redact_log_values(_: WrappedLogger, __: str, event_dict: EventDict) -> EventDict:
+    cleaned, _count = PIIRedactor.redact_structure(dict(event_dict))
+    return dict(cleaned)
+
+
+def _form_text(form: FormData, key: str) -> str:
+    value = form.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def _form_call_sid(form: FormData) -> str:
+    call_sid = _form_text(form, "CallSid")
+    return call_sid if _CALL_SID_RE.fullmatch(call_sid) else ""
+
+
+def _form_caller(form: FormData) -> str:
+    caller = _form_text(form, "From")
+    return PIIRedactor.redact_phone(caller) if caller else "Unknown Caller"
+
+
+def configure_logging(log_level: str, *, json_logs: bool = False) -> int:
     level = _LOG_LEVELS.get(log_level.strip().upper(), logging.INFO)
     logging.getLogger().setLevel(level)
     for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         logging.getLogger(logger_name).setLevel(level)
+    renderer: Processor = (
+        structlog.processors.JSONRenderer()
+        if json_logs
+        else structlog.dev.ConsoleRenderer(exception_formatter=structlog.dev.plain_traceback)
+    )
     structlog.configure(
+        processors=[
+            structlog.contextvars.merge_contextvars,
+            structlog.processors.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso", utc=True),
+            structlog.processors.format_exc_info,
+            _redact_log_values,
+            renderer,
+        ],
         wrapper_class=structlog.make_filtering_bound_logger(level),
         cache_logger_on_first_use=False,
     )
@@ -71,7 +117,7 @@ def configure_logging(log_level: str) -> int:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or Settings()
-    configure_logging(cfg.log_level)
+    configure_logging(cfg.log_level, json_logs=cfg.app_env != "local")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -115,6 +161,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.handoff_manager = handoff_manager
         app.state.tool_runner = tool_runner
         app.state.tools = tools
+        app.state.specialist_dialer = SpecialistDialer(cfg)
+        app.state.eval_run_lock = asyncio.Lock()
+        lifecycle = CallLifecycle(
+            durable,
+            hot_state,
+            drain,
+            ops_bus,
+            sweep_interval_seconds=cfg.call_sweep_interval_seconds,
+        )
+        app.state.lifecycle = lifecycle
+        lifecycle.start()
 
         loop = asyncio.get_running_loop()
         previous_sigterm: Any = None
@@ -151,6 +208,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await drain.wait_or_handoff(timeout_seconds=cfg.drain_timeout_seconds)
             if installed_sigterm and previous_sigterm is not None:
                 signal.signal(signal.SIGTERM, previous_sigterm)
+            await lifecycle.stop()
             await drain.close()
             await ops_bus.close()
             await hot_state.close()
@@ -200,62 +258,91 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 content={"status": "draining", "active_calls": drain.active_count},
             )
+        state = request.app.state
+        for dependency, store in (("database", state.durable), ("session_store", state.hot_state)):
+            try:
+                await asyncio.wait_for(store.ping(), timeout=DEPENDENCY_CHECK_TIMEOUT_SECONDS)
+            except Exception as exc:
+                logger.error(
+                    "dependency_unavailable",
+                    dependency=dependency,
+                    error_type=type(exc).__name__,
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"status": "unavailable", "dependency": dependency},
+                )
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content={"status": "ready", "active_calls": drain.active_count},
         )
 
+    async def _queue_without_briefing(call_sid: str, reason_code: str, caller_masked: str) -> None:
+        try:
+            async with asyncio.timeout(HANDOFF_WEBHOOK_BUDGET_SECONDS):
+                await app.state.handoff_manager.queue_without_briefing(
+                    call_sid=call_sid, reason_code=reason_code, caller_masked=caller_masked
+                )
+                await app.state.lifecycle.end_call(
+                    call_sid, "Caller moved to the specialist queue.", status="HANDOFF"
+                )
+        except Exception as exc:
+            logger.error("handoff_queue_failed", call_sid=call_sid, error_type=type(exc).__name__)
+
     @app.post("/twiml")
     async def twiml_voice_webhook(request: Request) -> Response:
         await verify_twilio_request(request, request.app.state.settings)
-        drain: DrainController = request.app.state.drain
-        if drain.is_draining:
+        if request.app.state.drain.is_draining:
             form = await request.form()
-            raw_sid = form.get("CallSid")
-            call_sid = (
-                raw_sid
-                if isinstance(raw_sid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", raw_sid)
-                else f"drain-{uuid.uuid4().hex[:8]}"
+            call_sid = _form_call_sid(form) or f"drain-{uuid.uuid4().hex[:8]}"
+            await _queue_without_briefing(call_sid, "drain_deadline", _form_caller(form))
+            return Response(
+                content=HandoffManager.conference_twiml(call_sid), media_type="application/xml"
             )
-            raw_from = form.get("From")
-            from_number = raw_from if isinstance(raw_from, str) else ""
-            caller_masked = (
-                PIIRedactor.redact_phone(from_number) if from_number else "Unknown Caller"
-            )
-            try:
-                await request.app.state.handoff_manager.initiate_handoff(
-                    call_sid=call_sid,
-                    reason_code="drain_deadline",
-                    caller_masked=caller_masked,
-                    customer_name="Unidentified Caller",
-                    guardrail=GuardrailState(),
-                    memory_entries=[],
-                    executed_actions=[],
-                    recent_turns=[],
-                    urgency="HIGH",
-                    handoff_id=call_sid,
-                    preserve_existing=True,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "drain_twiml_handoff_register_failed",
-                    call_sid=call_sid,
-                    error=str(exc),
-                )
-            fallback_xml = HandoffManager.build_conference_twiml(
-                json.dumps({"handoff_id": call_sid})
-            )
-            return Response(content=fallback_xml, media_type="application/xml")
         twiml_xml = request.app.state.tac_integration.build_conversation_relay_twiml()
         return Response(content=twiml_xml, media_type="application/xml")
 
     @app.post("/webhooks/handoff")
     async def handoff_action_webhook(request: Request) -> Response:
+        """Where Twilio goes when the relay session ends, for any reason."""
         await verify_twilio_request(request, request.app.state.settings)
         form = await request.form()
-        handoff_data_raw = str(form.get("HandoffData", "{}"))
-        twiml = HandoffManager.build_conference_twiml(handoff_data_raw)
-        return Response(content=twiml, media_type="application/xml")
+        handoff_data = _form_text(form, "HandoffData")
+        call_sid = _form_call_sid(form)
+
+        if _form_text(form, "SessionStatus") == "completed" and not handoff_data:
+            try:
+                async with asyncio.timeout(HANDOFF_WEBHOOK_BUDGET_SECONDS):
+                    await app.state.lifecycle.end_call(call_sid, "Caller hung up.")
+            except Exception as exc:
+                logger.error("call_end_failed", call_sid=call_sid, error_type=type(exc).__name__)
+            return Response(content=EMPTY_TWIML, media_type="application/xml")
+
+        packet = HandoffManager.parse_packet(handoff_data)
+        if packet is None:
+            call_sid = call_sid or f"relay-{uuid.uuid4().hex[:8]}"
+            await _queue_without_briefing(call_sid, "runtime_error", _form_caller(form))
+            return Response(
+                content=HandoffManager.conference_twiml(call_sid), media_type="application/xml"
+            )
+
+        try:
+            async with asyncio.timeout(HANDOFF_WEBHOOK_BUDGET_SECONDS):
+                await app.state.handoff_manager.queue(packet)
+                await app.state.lifecycle.end_call(
+                    packet.call_sid, "Caller moved to the specialist queue.", status="HANDOFF"
+                )
+        except Exception as exc:
+            logger.error(
+                "handoff_queue_failed",
+                call_sid=packet.call_sid,
+                handoff_id=packet.handoff_id,
+                error_type=type(exc).__name__,
+            )
+        return Response(
+            content=HandoffManager.conference_twiml(packet.handoff_id, packet.language),
+            media_type="application/xml",
+        )
 
     @app.websocket("/ws/ops")
     async def ops_websocket(websocket: WebSocket) -> None:
@@ -265,7 +352,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await websocket.close(code=1008)
             return
         if expected_key:
-            provided_key = websocket.query_params.get("api_key", "")
+            provided_key = websocket.headers.get("X-API-Key", "")
             ticket = websocket.query_params.get("ticket", "")
             authorized = bool(provided_key and hmac.compare_digest(provided_key, expected_key))
             if not authorized and ticket:
@@ -336,21 +423,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         pending_drain_reason: str | None = None
         closing = False
 
-        async def _on_handoff(reason_code: str) -> None:
+        async def _on_handoff(reason_code: str) -> bool:
             nonlocal pending_drain_reason
             pending_drain_reason = reason_code
             if not setup_in_progress and not setup_done.is_set():
                 with suppress(Exception):
                     await websocket.close(code=1001)
-                return
+                return False
             if setup_in_progress:
                 await setup_done.wait()
-            if not closing and orchestrator.call_sid and not orchestrator.is_closed:
-                await orchestrator.trigger_warm_handoff(reason_code)
+            return not closing and await orchestrator.trigger_warm_handoff(reason_code)
 
-        registered_handler: Callable[[str], Awaitable[None]] = _on_handoff
+        registered_handler: HandoffHandler = _on_handoff
         state.drain.register(registered_sid, registered_handler)
-        disconnected_abruptly = False
+        may_reconnect = False
         try:
             while True:
                 raw_text = await websocket.receive_text()
@@ -366,6 +452,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await websocket.close(code=1009)
                     return
                 payload = json.loads(raw_text)
+                if isinstance(payload, dict) and payload.get("type") not in INBOUND_EVENT_TYPES:
+                    logger.warning("relay_frame_ignored", call_sid=orchestrator.call_sid)
+                    if orchestrator.call_sid:
+                        await state.durable.append_audit_event(
+                            orchestrator.call_sid,
+                            "UNKNOWN_FRAME_IGNORED",
+                            "WARN",
+                            "Ignored a ConversationRelay frame of a type this version does not know.",
+                        )
+                    continue
                 event = parse_inbound_event(payload)
 
                 if isinstance(event, SetupEvent):
@@ -400,17 +496,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await orchestrator.handle_config_updated(event)
                 elif isinstance(event, ErrorEvent):
                     await orchestrator.handle_error(event)
-        except (WebSocketDisconnect, asyncio.CancelledError):
-            closing = True
-            disconnected_abruptly = True
+        except WebSocketDisconnect as exc:
+            may_reconnect = exc.code != CALLER_HUNG_UP_CLOSE_CODE
+        except asyncio.CancelledError:
+            may_reconnect = True
         except Exception as exc:
-            logger.warning("relay_ws_error", call_sid=orchestrator.call_sid, error=str(exc))
-            if orchestrator.call_sid:
-                await orchestrator.trigger_warm_handoff("runtime_error", urgency="HIGH")
+            logger.warning(
+                "relay_ws_error",
+                call_sid=orchestrator.call_sid,
+                error_type=type(exc).__name__,
+                invalid_fields=(
+                    [".".join(map(str, e["loc"])) for e in exc.errors(include_input=False)]
+                    if isinstance(exc, ValidationError)
+                    else []
+                ),
+            )
+            await orchestrator.trigger_warm_handoff("runtime_error", urgency="HIGH")
         finally:
             closing = True
             if registered_sid:
                 state.drain.unregister(registered_sid, registered_handler)
-            await orchestrator.close(terminal=not disconnected_abruptly)
+            await orchestrator.close(terminal=not may_reconnect)
 
     return app

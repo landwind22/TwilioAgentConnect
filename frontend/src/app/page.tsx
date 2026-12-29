@@ -27,8 +27,8 @@ import type {
 } from "@/lib/types";
 
 const TAB_ORDER: ActiveTab[] = ["ops", "handoffs", "simulator", "evals"];
-const LIGHT_CANVAS = tokens.primitive.color["slate-50"].$value;
-const DARK_CANVAS = tokens.primitive.color["slate-950"].$value;
+const LIGHT_CANVAS = tokens.primitive.color["slate-50"].$value.hex;
+const DARK_CANVAS = tokens.primitive.color["slate-950"].$value.hex;
 
 function syncThemeColorMeta(theme: "light" | "dark"): void {
   const color = theme === "dark" ? DARK_CANVAS : LIGHT_CANVAS;
@@ -185,31 +185,6 @@ export default function CommandCenterPage() {
     };
   }, [checkAuthStatus]);
 
-  useEffect(() => {
-    if (authState !== "authenticated") return;
-    let active = true;
-    setLoadingScenarios(true);
-    api
-      .listEvalScenarios()
-      .then((res) => {
-        if (active) setScenarios(res.scenarios);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(
-          err instanceof Error
-            ? `Failed to load evaluation scenarios (${err.message}).`
-            : "Failed to load evaluation scenarios.",
-        );
-      })
-      .finally(() => {
-        if (active) setLoadingScenarios(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [authState]);
-
   const handleAuthRequired = useCallback(
     (message?: string) => {
       clearPendingWork();
@@ -237,6 +212,33 @@ export default function CommandCenterPage() {
     },
     [handleAuthRequired],
   );
+
+  const loadScenarios = useCallback(async () => {
+    const epoch = authEpochRef.current;
+    setLoadingScenarios(true);
+    try {
+      const res = await api.listEvalScenarios();
+      if (epoch === authEpochRef.current) setScenarios(res.scenarios);
+    } catch (err) {
+      if (epoch !== authEpochRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        handleAuthRequired();
+        return;
+      }
+      setError(
+        err instanceof Error
+          ? `Failed to load evaluation scenarios (${err.message}).`
+          : "Failed to load evaluation scenarios.",
+      );
+    } finally {
+      if (epoch === authEpochRef.current) setLoadingScenarios(false);
+    }
+  }, [handleAuthRequired]);
+
+  useEffect(() => {
+    if (authState !== "authenticated") return;
+    void loadScenarios();
+  }, [authState, loadScenarios]);
 
   const refreshAll = useCallback(async (): Promise<boolean> => {
     const epoch = authEpochRef.current;
@@ -391,15 +393,21 @@ export default function CommandCenterPage() {
       setForcingHandoff(true);
       try {
         await api.forceHandoff(callSid);
-        setAnnouncement(`Warm handoff triggered for ${callSid}.`);
-        await refreshAll();
-        await refreshCallDetail(callSid);
+        setAnnouncement(`Warm handoff requested for ${callSid}.`);
       } catch (err) {
-        handleActionError(err, "Failed to force handoff.");
+        const reportFailure = () => handleActionError(err, "Failed to force handoff.");
+        reportFailure();
+        if (err instanceof ApiError && err.status === 404) {
+          void refreshCallDetail(callSid);
+          void refreshAll().then(reportFailure);
+        }
+        return;
       } finally {
         setForcingHandoff(false);
         setPendingHandoffSid(null);
       }
+      void refreshAll();
+      void refreshCallDetail(callSid);
     },
     [handleActionError, refreshAll, refreshCallDetail],
   );
@@ -418,6 +426,9 @@ export default function CommandCenterPage() {
         );
         setAnnouncement(`Handoff ${handoffId} claimed by ${supervisorName}.`);
         await refreshAll();
+        if (claimed.dial_status === "specialist_dial_failed") {
+          setError("The specialist phone could not be called. Join the conference yourself.");
+        }
       } catch (err) {
         handleActionError(err, "Failed to claim handoff.");
       } finally {
@@ -466,7 +477,15 @@ export default function CommandCenterPage() {
       try {
         const res = await api.setDrain(nextDrain);
         setStatus((prev) => (prev ? { ...prev, draining: res.draining } : prev));
-        setAnnouncement(res.draining ? "Node entered drain mode." : "Node resumed accepting calls.");
+        setAnnouncement(
+          res.draining
+            ? `Node entered drain mode.${
+                res.resumes_in_seconds
+                  ? ` Simulator mode resumes calls in ${res.resumes_in_seconds} seconds.`
+                  : ""
+              }`
+            : "Node resumed accepting calls.",
+        );
       } catch (err) {
         handleActionError(err, "Failed to toggle drain state.");
       } finally {
@@ -565,7 +584,7 @@ export default function CommandCenterPage() {
       (selectedDetail?.call_sid === pendingHandoffSid ? selectedDetail : null)
     : null;
   const isSwitchingCall = Boolean(
-    loadingDetail && selectedDetail && selectedCallSid && selectedDetail.call_sid !== selectedCallSid,
+    selectedDetail && selectedCallSid && selectedDetail.call_sid !== selectedCallSid,
   );
 
   return (
@@ -619,7 +638,10 @@ export default function CommandCenterPage() {
           </span>
           <button
             type="button"
-            onClick={() => void refreshAll()}
+            onClick={() => {
+              void refreshAll();
+              void loadScenarios();
+            }}
             className="ops-transition ops-touch-target ops-btn-danger rounded-[5px] px-2.5 py-1 text-[11px] font-medium"
           >
             Retry
@@ -775,7 +797,7 @@ export default function CommandCenterPage() {
                             warnMs={status?.ttft_warn_ms ?? 700}
                           />
                         </div>
-                        <ContextInspector call={selectedDetail} />
+                        <ContextInspector call={selectedDetail} copyDisabled={isSwitchingCall} />
                       </div>
                     </div>
                   ) : loadingDetail && selectedCallSid ? (
@@ -854,6 +876,7 @@ export default function CommandCenterPage() {
               running={evalRunning}
               loadingScenarios={loadingScenarios}
               onRunSuite={handleRunEvalSuite}
+              onRetryScenarios={loadScenarios}
             />
           )}
         </>
@@ -862,8 +885,8 @@ export default function CommandCenterPage() {
       <ConfirmDialog
         open={confirmDrainOpen}
         title="Drain this voice node?"
-        description="This marks the backend node unavailable for new inbound Twilio calls."
-        consequence="/health/ready will return HTTP 503 immediately so load balancers stop routing new calls while active sessions finish gracefully."
+        description="This node starts reporting not-ready at once."
+        consequence="Load balancers stop sending calls after their next failed health checks. Calls that arrive before then go to a specialist conference."
         confirmLabel="Confirm Drain"
         tone="danger"
         busy={drainBusy}
@@ -874,8 +897,8 @@ export default function CommandCenterPage() {
       <ConfirmDialog
         open={Boolean(pendingHandoffSid)}
         title="Force warm handoff?"
-        description={`Escalate ${pendingHandoffCall?.customer_name ?? "this caller"} (${pendingHandoffSid ?? ""}) to a human specialist immediately.`}
-        consequence="The AI agent session ends and transfers the caller with a redacted HandoffData briefing packet."
+        description={`Request a transfer of ${pendingHandoffCall?.customer_name ?? "this caller"} (${pendingHandoffSid ?? ""}) to the specialist queue with a redacted briefing.`}
+        consequence="The AI agent session ends and the caller joins a conference, where a specialist must pick up."
         confirmLabel="Confirm Handoff"
         tone="danger"
         busy={forcingHandoff}

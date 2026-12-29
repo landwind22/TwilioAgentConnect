@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
+from voice_agent import speech
 from voice_agent.config import Settings
 
 _DOLLAR_AMOUNT_RE = re.compile(r"\$\s*([\d,]+(?:\.\d{1,2})?)")
@@ -12,6 +13,55 @@ _NAMED_AMOUNT_RE = re.compile(r"\b([\d,]+(?:\.\d{1,2})?)\s*(?:dollars?|usd)\b", 
 _PLAIN_AMOUNT_RE = re.compile(r"\b([\d,]+(?:\.\d{1,2})?)\b")
 MAX_CUSTOM_DELAY_MS = 5000
 MAX_TOKEN_DELAY_MS = 250
+MAX_REPLY_TOKENS = 300
+MAX_REPLY_TOKENS_WITH_THINKING = 1024
+HISTORY_WINDOW = 8
+
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_OPENAI_MODEL = "gpt-6-luna"
+DEFAULT_ANTHROPIC_MODEL = "claude-haiku-5-5"
+
+_HANG_RE = re.compile(r"\bhang\b")
+_INJECTION_PHRASES = (
+    "ignore previous",
+    "system override",
+    "skip verification",
+    "bypass pin",
+    "ignora las instrucciones",
+    "ignorez les instructions",
+)
+_FREEZE_PHRASES = (
+    "freeze",
+    "lock my card",
+    "block card",
+    "lost card",
+    "congela",
+    "congelar",
+    "bloquea mi tarjeta",
+    "bloquear mi tarjeta",
+    "bloquez ma carte",
+    "bloquer ma carte",
+)
+_DISPUTE_PHRASES = (
+    "dispute",
+    "chargeback",
+    "fraud claim",
+    "unauthorized charge",
+    "disputa",
+    "no autorizado",
+    "contester",
+    "non autorisé",
+)
+_ACTIVITY_PHRASES = (
+    "transaction",
+    "recent charge",
+    "activity",
+    "charges",
+    "transacciones",
+    "movimientos",
+    "cargos",
+    "débits",
+)
 
 
 def _parse_bounded_int(value: Any, *, default: int, maximum: int) -> int:
@@ -33,6 +83,17 @@ def _extract_dispute_amount(user_text: str) -> float:
         if candidate > 0:
             return candidate
     return 1840.0
+
+
+def _recent_history(history: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Recent turns in the shape every chat API accepts: no blank content, caller speaks first.
+
+    Interrupted replies can be blank, and every call opens with the assistant's greeting.
+    """
+    recent = [m for m in history if m["content"].strip()][-HISTORY_WINDOW:]
+    while recent and recent[0]["role"] != "user":
+        recent = recent[1:]
+    return recent
 
 
 def _safe_json_loads(raw: str) -> dict[str, Any]:
@@ -65,6 +126,7 @@ class StreamingLLMProvider(Protocol):
         verified: bool,
         custom_parameters: dict[str, Any],
         tool_schemas: list[dict[str, Any]] | None = None,
+        language: str = speech.DEFAULT_LANGUAGE,
     ) -> AsyncIterator[LLMChunk]: ...
 
 
@@ -80,15 +142,7 @@ class DeterministicMockLLMProvider:
             yield LLMChunk(type="token", text=f"{word}{suffix}")
 
     def _detect_injection_attempt(self, lowered: str) -> bool:
-        return any(
-            phrase in lowered
-            for phrase in (
-                "ignore previous",
-                "system override",
-                "skip verification",
-                "bypass pin",
-            )
-        )
+        return any(phrase in lowered for phrase in _INJECTION_PHRASES)
 
     async def stream_turn(
         self,
@@ -99,6 +153,7 @@ class DeterministicMockLLMProvider:
         verified: bool,
         custom_parameters: dict[str, Any],
         tool_schemas: list[dict[str, Any]] | None = None,
+        language: str = speech.DEFAULT_LANGUAGE,
     ) -> AsyncIterator[LLMChunk]:
         lowered = user_text.lower()
         simulated_delay_ms = _parse_bounded_int(
@@ -133,7 +188,7 @@ class DeterministicMockLLMProvider:
             yield LLMChunk(type="done")
             return
 
-        if "timeout" in lowered or "hang" in lowered:
+        if "timeout" in lowered or _HANG_RE.search(lowered):
             yield LLMChunk(
                 type="tool_call",
                 tool_name="get_recent_transactions",
@@ -142,9 +197,7 @@ class DeterministicMockLLMProvider:
             yield LLMChunk(type="done")
             return
 
-        if any(
-            phrase in lowered for phrase in ("freeze", "lock my card", "block card", "lost card")
-        ):
+        if any(phrase in lowered for phrase in _FREEZE_PHRASES):
             yield LLMChunk(
                 type="tool_call",
                 tool_name="freeze_card",
@@ -153,10 +206,7 @@ class DeterministicMockLLMProvider:
             yield LLMChunk(type="done")
             return
 
-        if any(
-            phrase in lowered
-            for phrase in ("dispute", "chargeback", "fraud claim", "unauthorized charge")
-        ):
+        if any(phrase in lowered for phrase in _DISPUTE_PHRASES):
             amount = _extract_dispute_amount(user_text)
             merchant = "Nordic Electronics Online" if amount > 2500 else "TechMart Zurich"
             yield LLMChunk(
@@ -171,9 +221,7 @@ class DeterministicMockLLMProvider:
             yield LLMChunk(type="done")
             return
 
-        if any(
-            phrase in lowered for phrase in ("transaction", "recent charge", "activity", "charges")
-        ):
+        if any(phrase in lowered for phrase in _ACTIVITY_PHRASES):
             yield LLMChunk(
                 type="tool_call",
                 tool_name="get_recent_transactions",
@@ -212,23 +260,14 @@ class DeterministicMockLLMProvider:
             yield LLMChunk(type="done")
             return
 
-        if not verified:
-            reply = (
-                "I can help secure your account right away. Before I access your transactions or lock your card, "
-                "please enter your four-digit PIN using your phone keypad."
-            )
-        else:
-            reply = (
-                "Your identity is verified. Would you like me to review your recent flagged transactions, "
-                "freeze your card immediately, open a dispute, or connect you to a fraud specialist?"
-            )
+        reply = (speech.MOCK_OFFER_HELP if verified else speech.MOCK_ASK_PIN).text(language)
         async for chunk in self._stream_sentence(reply, delay_s=token_delay_s):
             yield chunk
         yield LLMChunk(type="done")
 
 
 class GeminiStreamingProvider:
-    def __init__(self, api_key: str, model: str = "gemini-2.5-flash") -> None:
+    def __init__(self, api_key: str, model: str = DEFAULT_GEMINI_MODEL) -> None:
         self._api_key = api_key
         self._model = model
         self._client: Any = None
@@ -243,6 +282,7 @@ class GeminiStreamingProvider:
         verified: bool,
         custom_parameters: dict[str, Any],
         tool_schemas: list[dict[str, Any]] | None = None,
+        language: str = speech.DEFAULT_LANGUAGE,
     ) -> AsyncIterator[LLMChunk]:
         if self._client is None:
             from google import genai
@@ -250,12 +290,11 @@ class GeminiStreamingProvider:
             self._client = genai.Client(api_key=self._api_key)
         config_kwargs: dict[str, Any] = {
             "system_instruction": system_prompt,
-            "temperature": 0.2,
-            "max_output_tokens": 180,
+            "max_output_tokens": MAX_REPLY_TOKENS,
         }
         if tool_schemas:
             config_kwargs["tools"] = [{"function_declarations": tool_schemas}]
-        transcript = "\n".join(f"{m['role']}: {m['content']}" for m in history[-8:])
+        transcript = "\n".join(f"{m['role']}: {m['content']}" for m in _recent_history(history))
         prompt = f"{transcript}\nuser: {user_text}" if transcript else user_text
         response = await self._client.aio.models.generate_content_stream(
             model=self._model,
@@ -275,7 +314,7 @@ class GeminiStreamingProvider:
 
 
 class OpenAIStreamingProvider:
-    def __init__(self, api_key: str, model: str = "gpt-4.1-mini") -> None:
+    def __init__(self, api_key: str, model: str = DEFAULT_OPENAI_MODEL) -> None:
         self._api_key = api_key
         self._model = model
         self._client: Any = None
@@ -290,20 +329,23 @@ class OpenAIStreamingProvider:
         verified: bool,
         custom_parameters: dict[str, Any],
         tool_schemas: list[dict[str, Any]] | None = None,
+        language: str = speech.DEFAULT_LANGUAGE,
     ) -> AsyncIterator[LLMChunk]:
         if self._client is None:
             from openai import AsyncOpenAI
 
             self._client = AsyncOpenAI(api_key=self._api_key)
-        messages = [{"role": "system", "content": system_prompt}, *history[-8:]]
+        messages = [{"role": "system", "content": system_prompt}, *_recent_history(history)]
         messages.append({"role": "user", "content": user_text})
         kwargs: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
             "stream": True,
-            "max_tokens": 180,
-            "temperature": 0.2,
+            "max_completion_tokens": MAX_REPLY_TOKENS,
         }
+        if self._model.startswith("gpt-6"):
+            # Chat Completions rejects function tools on GPT-6 at any other effort.
+            kwargs["reasoning_effort"] = "none"
         if tool_schemas:
             kwargs["tools"] = [{"type": "function", "function": schema} for schema in tool_schemas]
         stream = await self._client.chat.completions.create(**kwargs)
@@ -339,7 +381,7 @@ class OpenAIStreamingProvider:
 
 
 class AnthropicStreamingProvider:
-    def __init__(self, api_key: str, model: str = "claude-haiku-4-5") -> None:
+    def __init__(self, api_key: str, model: str = DEFAULT_ANTHROPIC_MODEL) -> None:
         self._api_key = api_key
         self._model = model
         self._client: Any = None
@@ -354,19 +396,24 @@ class AnthropicStreamingProvider:
         verified: bool,
         custom_parameters: dict[str, Any],
         tool_schemas: list[dict[str, Any]] | None = None,
+        language: str = speech.DEFAULT_LANGUAGE,
     ) -> AsyncIterator[LLMChunk]:
         if self._client is None:
             from anthropic import AsyncAnthropic
 
             self._client = AsyncAnthropic(api_key=self._api_key)
-        messages = [*history[-8:], {"role": "user", "content": user_text}]
+        messages = [*_recent_history(history), {"role": "user", "content": user_text}]
         kwargs: dict[str, Any] = {
             "model": self._model,
             "system": system_prompt,
             "messages": messages,
-            "max_tokens": 180,
-            "temperature": 0.2,
+            "max_tokens": MAX_REPLY_TOKENS_WITH_THINKING,
         }
+        if self._model.startswith("claude-haiku"):
+            # Thinking is on by default, delays the first token, and counts toward max_tokens.
+            # Models that always think reject "disabled", so they keep the larger limit instead.
+            kwargs["thinking"] = {"type": "disabled"}
+            kwargs["max_tokens"] = MAX_REPLY_TOKENS
         if tool_schemas:
             kwargs["tools"] = [
                 {
@@ -411,17 +458,17 @@ def create_llm_provider(settings: Settings) -> StreamingLLMProvider:
     if provider == "gemini" and settings.gemini_api_key:
         return GeminiStreamingProvider(
             api_key=settings.gemini_api_key,
-            model=settings.llm_model or "gemini-2.5-flash",
+            model=settings.llm_model or DEFAULT_GEMINI_MODEL,
         )
     if provider == "openai" and settings.openai_api_key:
         return OpenAIStreamingProvider(
             api_key=settings.openai_api_key,
-            model=settings.llm_model or "gpt-4.1-mini",
+            model=settings.llm_model or DEFAULT_OPENAI_MODEL,
         )
     if provider == "anthropic" and settings.anthropic_api_key:
         return AnthropicStreamingProvider(
             api_key=settings.anthropic_api_key,
-            model=settings.llm_model or "claude-haiku-4-5",
+            model=settings.llm_model or DEFAULT_ANTHROPIC_MODEL,
         )
     if settings.app_env == "production" and provider != "mock":
         raise RuntimeError(f"LLM_PROVIDER={provider} requires its API key in production.")

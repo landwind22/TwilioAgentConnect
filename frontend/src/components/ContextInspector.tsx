@@ -10,6 +10,7 @@ type InspectorTab = "memory" | "intelligence" | "audit" | "wire";
 
 interface ContextInspectorProps {
   call: CallDetail;
+  copyDisabled?: boolean;
 }
 
 const INSPECTOR_TABS: InspectorTab[] = ["memory", "intelligence", "audit", "wire"];
@@ -20,7 +21,10 @@ function severityTone(severity: string): BadgeTone {
   return "neutral";
 }
 
-export const ContextInspector = memo(function ContextInspector({ call }: ContextInspectorProps) {
+export const ContextInspector = memo(function ContextInspector({
+  call,
+  copyDisabled = false,
+}: ContextInspectorProps) {
   const [tab, setTab] = useState<InspectorTab>("memory");
   const { copiedId, copyError, copyAnnouncement, copy } = useClipboardFeedback(
     `${call.call_sid}:${tab}`,
@@ -207,8 +211,9 @@ export const ContextInspector = memo(function ContextInspector({ call }: Context
                     </Badge>
                     <button
                       type="button"
+                      disabled={copyDisabled}
                       onClick={() => void handleCopyBriefing()}
-                      className="ops-transition ops-touch-target ops-btn-secondary ops-no-print inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 text-[11px] font-medium"
+                      className="ops-transition ops-touch-target ops-btn-secondary ops-no-print inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       {copiedId === "briefing" ? (
                         <Check className="h-3 w-3" strokeWidth={1.6} aria-hidden="true" />
@@ -370,9 +375,10 @@ export const ContextInspector = memo(function ContextInspector({ call }: Context
                       </span>
                       <button
                         type="button"
+                        disabled={copyDisabled}
                         onClick={() => handleCopy(frameId, frame.frame_type, frame.payload)}
                         aria-label={`Copy ${frame.frame_type} frame JSON`}
-                        className="ops-transition ops-touch-target ops-btn-secondary ops-no-print inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 text-[11px]"
+                        className="ops-transition ops-touch-target ops-btn-secondary ops-no-print inline-flex items-center gap-1 rounded-[4px] px-2 py-0.5 text-[11px] disabled:cursor-not-allowed disabled:opacity-45"
                         style={{ color: "var(--text-secondary)" }}
                       >
                         {copiedId === frameId ? (

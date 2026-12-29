@@ -8,5 +8,6 @@ Implements Twilio's December 2026 Voice AI AWS reference architecture in `us-eas
 - **Autoscaling on `ActiveConnectionCount`** scales on concurrent WebSocket calls rather than HTTP RPS.
 - **ElastiCache Valkey (multi-AZ replication group)** stores sub-millisecond hot call state and atomic Lua rate limits with TLS + encryption at rest.
 - **RDS PostgreSQL 17 Multi-AZ** stores durable transcripts, disputes, handoff packets, eval runs, and immutable audit logs.
-- **Lambda TwiML Failover Router (`lambda_failover.py`)** packaged via `archive_file` with CloudWatch Logs IAM attachment for out-of-band warm conference fallback.
+- **Lambda TwiML Failover Router (`lambda_failover.py`)** packaged via `archive_file` with CloudWatch Logs IAM attachment for out-of-band warm conference fallback. Callers wait in `aegis-handoff-{CallSid}`, the same room name the runtime uses when it has no briefing.
+- **Specialist dial-out**: set `twilio_phone_number` and `twilio_specialist_phone` so claiming a handoff rings the specialist into the room. Leave them empty to join rooms manually.
 - **Secrets Manager** injects `TWILIO_AUTH_TOKEN`, `GEMINI_API_KEY`, and credentialed `DATABASE_URL` via scoped `secretsmanager:GetSecretValue` IAM permissions.

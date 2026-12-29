@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
@@ -38,8 +39,8 @@ def test_twiml_contains_native_language_and_failover_element() -> None:
         assert len(failovers) == 1
         backup_langs = failovers[0].findall("Language")
         assert [lang.attrib["code"] for lang in backup_langs] == ["en-US", "es-US", "fr-FR"]
-        assert backup_langs[0].attrib["transcriptionProvider"] == "google"
-        assert backup_langs[0].attrib["ttsProvider"] == "google"
+        assert backup_langs[0].attrib["transcriptionProvider"] == "Google"
+        assert backup_langs[0].attrib["ttsProvider"] == "Google"
         assert backup_langs[0].attrib["voice"] == "en-US-Neural2-F"
         assert "voice" not in backup_langs[1].attrib
         assert "voice" not in backup_langs[2].attrib
@@ -98,6 +99,7 @@ def test_websocket_reconnect_recovers_verified_session() -> None:
             for digit in "4821":
                 ws1.send_json({"type": "dtmf", "digit": digit})
             receive_turn_frames(ws1)
+            ws1.close(code=1006)
 
         with client.websocket_connect("/ws/conversation-relay") as ws2:
             ws2.send_json(
@@ -630,18 +632,13 @@ async def test_handoff_retry_reuses_id_and_rejects_post_handoff_dtmf() -> None:
     hot = InMemoryHotStateStore()
     mem = LocalCanonicalMemoryClient(durable)
     bus = OpsEventBus()
-    real_handoff = HandoffManager(durable, bus)
-    seen_ids: list[str] = []
-    attempts = 0
+    offered_ids: list[str] = []
 
-    class _FlakyHandoff(HandoffManager):
-        async def initiate_handoff(self, **kwargs: Any) -> Any:
-            nonlocal attempts
-            attempts += 1
-            seen_ids.append(str(kwargs.get("handoff_id") or ""))
-            if attempts == 1:
-                raise RuntimeError("transient db error")
-            return await real_handoff.initiate_handoff(**kwargs)
+    async def _send(msg: Any) -> None:
+        if msg.type == "end":
+            offered_ids.append(json.loads(msg.handoff_data)["handoff_id"])
+            if len(offered_ids) == 1:
+                raise RuntimeError("socket hiccup")
 
     orch = TurnOrchestrator(
         settings=cfg,
@@ -652,9 +649,9 @@ async def test_handoff_retry_reuses_id_and_rejects_post_handoff_dtmf() -> None:
         llm=DeterministicMockLLMProvider(),
         tool_runner=TimeoutToolRunner(),
         tools=build_fraud_domain_pack(durable, mem),
-        handoff_manager=_FlakyHandoff(durable, bus),
+        handoff_manager=HandoffManager(durable, bus),
         ops_bus=bus,
-        send_fn=lambda _msg: asyncio.sleep(0),
+        send_fn=_send,
     )
     await orch.handle_setup(
         SetupEvent(
@@ -666,10 +663,11 @@ async def test_handoff_retry_reuses_id_and_rejects_post_handoff_dtmf() -> None:
     )
     import pytest
 
-    with pytest.raises(RuntimeError, match="transient db error"):
+    with pytest.raises(RuntimeError, match="socket hiccup"):
         await orch.trigger_warm_handoff("runtime_error")
-    await orch.trigger_warm_handoff("runtime_error")
-    assert len(seen_ids) == 2 and seen_ids[0] == seen_ids[1] and seen_ids[0]
+    assert await orch.trigger_warm_handoff("runtime_error") is True
+    assert len(offered_ids) == 2 and offered_ids[0] == offered_ids[1]
+    assert [h["handoff_id"] for h in await durable.list_handoffs()] == [offered_ids[0]]
 
     before = await durable.get_call_detail("CA_RETRY")
     assert before is not None and before["ended_at"] is not None
@@ -687,8 +685,9 @@ async def test_drain_bounds_stalled_handoff_and_remote_bus_dispatch() -> None:
 
     drain = DrainController()
 
-    async def _stalled(_: str) -> None:
+    async def _stalled(_: str) -> bool:
         await asyncio.sleep(10)
+        return True
 
     drain.register("CA_STALL", _stalled)
     started = time.monotonic()
@@ -698,8 +697,9 @@ async def test_drain_bounds_stalled_handoff_and_remote_bus_dispatch() -> None:
 
     called: list[str] = []
 
-    async def _owned(reason: str) -> None:
+    async def _owned(reason: str) -> bool:
         called.append(reason)
+        return True
 
     drain.register("CA_REMOTE", _owned)
     assert (
@@ -1584,7 +1584,7 @@ async def test_startup_config_no_false_failover_info_guards_and_send_failure_han
     event_types = {e["event_type"] for e in detail["audit_events"]}
     assert "PROVIDER_FAILOVER" not in event_types
     assert "PII_REDACTED" in event_types
-    serialized_detail = str(detail)
+    serialized_detail = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+Z", "<timestamp>", str(detail))
     assert "739" not in serialized_detail
     assert "4111111111111111" not in serialized_detail
 

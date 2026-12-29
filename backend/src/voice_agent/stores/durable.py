@@ -2,6 +2,8 @@ import asyncio
 import json
 import sqlite3
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -13,6 +15,7 @@ from voice_agent.security.credentials import hash_secret
 from voice_agent.security.redaction import PIIRedactor
 
 WIRE_FRAME_DISPLAY_LIMIT = 120
+_STAGE_FOR_ENDED_STATUS = {"CLOSED": "CLOSED", "HANDOFF": "HANDOFF_IN_PROGRESS"}
 
 SEED_CUSTOMERS: list[dict[str, Any]] = [
     {
@@ -242,6 +245,15 @@ CREATE TABLE IF NOT EXISTS eval_runs (
     results_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_turns_call ON turns (call_sid, id);
+CREATE INDEX IF NOT EXISTS idx_audit_events_call ON audit_events (call_sid, id);
+CREATE INDEX IF NOT EXISTS idx_audit_events_type ON audit_events (event_type);
+CREATE INDEX IF NOT EXISTS idx_wire_frames_call ON wire_frames (call_sid, id);
+CREATE INDEX IF NOT EXISTS idx_handoffs_call ON handoffs (call_sid);
+CREATE INDEX IF NOT EXISTS idx_calls_updated ON calls (updated_at);
+CREATE INDEX IF NOT EXISTS idx_transactions_customer ON transactions (customer_id);
+CREATE INDEX IF NOT EXISTS idx_memory_entries_phone ON memory_entries (caller_phone);
 """
 
 
@@ -368,6 +380,14 @@ def _new_dispute_record(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class WireFrame:
+    direction: str
+    frame_type: str
+    payload: dict[str, Any]
+    created_at: str = field(default_factory=_utcnow_iso)
+
+
 class DurableStore(Protocol):
     async def init_schema(self, *, seed_demo: bool = True) -> None: ...
 
@@ -399,11 +419,15 @@ class DurableStore(Protocol):
         metadata: dict[str, Any] | None = None,
     ) -> None: ...
 
-    async def append_wire_frame(
-        self, call_sid: str, direction: str, frame_type: str, payload: dict[str, Any]
-    ) -> None: ...
+    async def append_wire_frames(self, call_sid: str, frames: Sequence[WireFrame]) -> None: ...
 
-    async def list_calls(self, status_filter: str | None = None) -> list[dict[str, Any]]: ...
+    async def list_calls(
+        self, status_filter: str | None = None, limit: int | None = None
+    ) -> list[dict[str, Any]]: ...
+
+    async def close_live_call(self, call_sid: str, status: str = "CLOSED") -> bool: ...
+
+    async def ping(self) -> None: ...
 
     async def get_call_detail(self, call_sid: str) -> dict[str, Any] | None: ...
 
@@ -647,29 +671,49 @@ class SQLiteDurableStore:
         )
         await conn.commit()
 
-    async def append_wire_frame(
-        self, call_sid: str, direction: str, frame_type: str, payload: dict[str, Any]
-    ) -> None:
+    async def append_wire_frames(self, call_sid: str, frames: Sequence[WireFrame]) -> None:
         conn = await self._get_conn()
-        await conn.execute(
+        await conn.executemany(
             """
             INSERT INTO wire_frames (call_sid, direction, frame_type, payload_json, created_at)
             VALUES (?, ?, ?, ?, ?)
             """,
-            (call_sid, direction, frame_type, json.dumps(payload), _utcnow_iso()),
+            [
+                (call_sid, f.direction, f.frame_type, json.dumps(f.payload), f.created_at)
+                for f in frames
+            ],
         )
         await conn.commit()
 
-    async def list_calls(self, status_filter: str | None = None) -> list[dict[str, Any]]:
+    async def list_calls(
+        self, status_filter: str | None = None, limit: int | None = None
+    ) -> list[dict[str, Any]]:
         conn = await self._get_conn()
+        where, params = "", []
         if status_filter and status_filter.lower() != "all":
-            cursor = await conn.execute(
-                "SELECT * FROM calls WHERE LOWER(status) = LOWER(?) ORDER BY updated_at DESC",
-                (status_filter,),
-            )
-        else:
-            cursor = await conn.execute("SELECT * FROM calls ORDER BY updated_at DESC")
+            where, params = "WHERE LOWER(status) = LOWER(?)", [status_filter]
+        cursor = await conn.execute(
+            f"SELECT * FROM calls {where} ORDER BY updated_at DESC LIMIT ?",
+            (*params, -1 if limit is None else limit),
+        )
         return [_map_call_summary(r) for r in await cursor.fetchall()]
+
+    async def close_live_call(self, call_sid: str, status: str = "CLOSED") -> bool:
+        """End a call that is still marked LIVE. A call that already ended is left untouched."""
+        conn = await self._get_conn()
+        cursor = await conn.execute(
+            """
+            UPDATE calls SET status = ?, stage = ?, ended_at = updated_at
+            WHERE call_sid = ? AND status = 'LIVE'
+            """,
+            (status, _STAGE_FOR_ENDED_STATUS[status], call_sid),
+        )
+        await conn.commit()
+        return cursor.rowcount > 0
+
+    async def ping(self) -> None:
+        conn = await self._get_conn()
+        await conn.execute("SELECT 1")
 
     async def get_call_detail(self, call_sid: str) -> dict[str, Any] | None:
         conn = await self._get_conn()
@@ -1190,34 +1234,55 @@ class PostgresDurableStore:
                 _utcnow_iso(),
             )
 
-    async def append_wire_frame(
-        self, call_sid: str, direction: str, frame_type: str, payload: dict[str, Any]
-    ) -> None:
+    async def append_wire_frames(self, call_sid: str, frames: Sequence[WireFrame]) -> None:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
-            await conn.execute(
+            await conn.executemany(
                 """
                 INSERT INTO wire_frames (call_sid, direction, frame_type, payload_json, created_at)
                 VALUES ($1,$2,$3,$4,$5)
                 """,
-                call_sid,
-                direction,
-                frame_type,
-                json.dumps(payload),
-                _utcnow_iso(),
+                [
+                    (call_sid, f.direction, f.frame_type, json.dumps(f.payload), f.created_at)
+                    for f in frames
+                ],
             )
 
-    async def list_calls(self, status_filter: str | None = None) -> list[dict[str, Any]]:
+    async def list_calls(
+        self, status_filter: str | None = None, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        pool = await self._get_pool()
+        status = status_filter if status_filter and status_filter.lower() != "all" else None
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT * FROM calls WHERE $1::text IS NULL OR LOWER(status) = LOWER($1)
+                ORDER BY updated_at DESC LIMIT $2
+                """,
+                status,
+                limit,
+            )
+        return [_map_call_summary(r) for r in rows]
+
+    async def close_live_call(self, call_sid: str, status: str = "CLOSED") -> bool:
+        """End a call that is still marked LIVE. A call that already ended is left untouched."""
         pool = await self._get_pool()
         async with pool.acquire() as conn:
-            if status_filter and status_filter.lower() != "all":
-                rows = await conn.fetch(
-                    "SELECT * FROM calls WHERE LOWER(status) = LOWER($1) ORDER BY updated_at DESC",
-                    status_filter,
-                )
-            else:
-                rows = await conn.fetch("SELECT * FROM calls ORDER BY updated_at DESC")
-        return [_map_call_summary(r) for r in rows]
+            closed = await conn.fetchval(
+                """
+                UPDATE calls SET status = $1, stage = $2, ended_at = updated_at
+                WHERE call_sid = $3 AND status = 'LIVE' RETURNING call_sid
+                """,
+                status,
+                _STAGE_FOR_ENDED_STATUS[status],
+                call_sid,
+            )
+        return closed is not None
+
+    async def ping(self) -> None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            await conn.fetchval("SELECT 1")
 
     async def get_call_detail(self, call_sid: str) -> dict[str, Any] | None:
         pool = await self._get_pool()

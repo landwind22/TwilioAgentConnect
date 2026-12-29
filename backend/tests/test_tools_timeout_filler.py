@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 
 from voice_agent.guardrails.fsm import GuardrailEngine, RiskTier
+from voice_agent.speech import Phrase
 from voice_agent.tools.runner import TimeoutToolRunner, ToolSpec
 
 
@@ -18,8 +19,8 @@ async def test_slow_tool_emits_filler_then_completes() -> None:
         description="test",
         risk_tier=RiskTier.READ_SENSITIVE,
         timeout_ms=600,
-        filler_phrase="Checking now—one moment.",
-        spoken_fallback="Fallback.",
+        filler_phrase=Phrase("Checking now—one moment.", "", ""),
+        spoken_fallback=Phrase("Fallback.", "", ""),
         handler=slow_handler,
     )
     guardrails = GuardrailEngine()
@@ -49,8 +50,8 @@ async def test_hung_tool_emits_filler_and_times_out_with_fallback() -> None:
         description="test",
         risk_tier=RiskTier.READ_SENSITIVE,
         timeout_ms=220,
-        filler_phrase="Still checking.",
-        spoken_fallback="Service timed out; keeping your line open.",
+        filler_phrase=Phrase("Still checking.", "", ""),
+        spoken_fallback=Phrase("Service timed out; keeping your line open.", "", ""),
         handler=hung_handler,
     )
     guardrails = GuardrailEngine()

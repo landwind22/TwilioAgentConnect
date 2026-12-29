@@ -8,6 +8,7 @@ from typing import Any
 import structlog
 
 from voice_agent.guardrails.fsm import GuardrailEngine, RiskTier
+from voice_agent.speech import Phrase
 
 logger = structlog.get_logger(__name__)
 ToolHandler = Callable[[dict[str, Any], dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -20,13 +21,17 @@ class ToolSpec:
     description: str
     risk_tier: RiskTier
     timeout_ms: int
-    filler_phrase: str
-    spoken_fallback: str
+    filler_phrase: Phrase
+    spoken_fallback: Phrase
     handler: ToolHandler
     input_schema: dict[str, Any] = field(
         default_factory=lambda: {"type": "object", "properties": {}}
     )
     handoff_on_timeout: bool = False
+
+    @property
+    def mutates(self) -> bool:
+        return self.risk_tier in (RiskTier.WRITE_REVERSIBLE, RiskTier.WRITE_HIGH_IMPACT)
 
 
 def export_tool_schemas(tools: dict[str, ToolSpec]) -> list[dict[str, Any]]:
@@ -67,13 +72,16 @@ class TimeoutToolRunner:
         emit_filler: FillerCallback,
     ) -> ToolOutcome:
         started = time.perf_counter()
+        language = context.get("language")
+        fallback = spec.spoken_fallback.text(language)
+        filler = spec.filler_phrase.text(language)
         decision = guardrails.authorize_tool(spec.name, spec.risk_tier, args)
         if not decision.allowed:
             return ToolOutcome(
                 ok=False,
                 tool_name=spec.name,
                 policy_code=decision.code,
-                spoken_response=decision.reason,
+                spoken_response=decision.spoken.text(language),
                 duration_ms=round((time.perf_counter() - started) * 1000, 2),
                 requires_handoff=decision.requires_handoff,
                 data={"reason": decision.reason},
@@ -91,9 +99,9 @@ class TimeoutToolRunner:
         async def _emit_filler_if_slow() -> None:
             nonlocal filler_emitted
             await asyncio.sleep(filler_s)
-            if not tool_task.done() and spec.filler_phrase:
+            if not tool_task.done() and filler:
                 filler_emitted = True
-                await emit_filler(spec.filler_phrase)
+                await emit_filler(filler)
 
         filler_task = asyncio.create_task(_emit_filler_if_slow())
         try:
@@ -110,7 +118,7 @@ class TimeoutToolRunner:
                 ok=False,
                 tool_name=spec.name,
                 policy_code="TOOL_TIMEOUT",
-                spoken_response=spec.spoken_fallback,
+                spoken_response=fallback,
                 duration_ms=round((time.perf_counter() - started) * 1000, 2),
                 filler_emitted=filler_emitted,
                 timed_out=True,
@@ -127,7 +135,7 @@ class TimeoutToolRunner:
                 ok=False,
                 tool_name=spec.name,
                 policy_code="TOOL_ERROR",
-                spoken_response=spec.spoken_fallback,
+                spoken_response=fallback,
                 duration_ms=round((time.perf_counter() - started) * 1000, 2),
                 filler_emitted=filler_emitted,
                 data={"error": str(exc)},

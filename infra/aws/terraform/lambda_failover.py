@@ -1,7 +1,7 @@
 import base64
 import binascii
-import html
 import re
+import uuid
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -18,21 +18,23 @@ def _extract_call_sid(event: dict[str, Any]) -> str:
             try:
                 raw_body = base64.b64decode(raw_body).decode("utf-8", errors="ignore")
             except (binascii.Error, ValueError):
-                return "failover"
+                return ""
         form = parse_qs(raw_body)
         if form.get("CallSid"):
             return form["CallSid"][0]
-    return "failover"
+    return ""
 
 
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
-    call_sid = _SAFE_SID_RE.sub("", _extract_call_sid(event))[:40] or "failover"
-    room = html.escape(f"aegis-failover-{call_sid}", quote=True)
+    call_sid = _SAFE_SID_RE.sub("", _extract_call_sid(event))[:40]
+    # Same room name the console shows for this call. Without a CallSid the room must still be
+    # unique, or two callers would hear each other.
+    room = f"aegis-handoff-{call_sid or uuid.uuid4().hex}"
     twiml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         "<Response>"
         "<Say>Connecting you directly to our fraud protection team.</Say>"
-        f'<Dial><Conference beep="false">{room}</Conference></Dial>'
+        f'<Dial><Conference beep="false" endConferenceOnExit="true">{room}</Conference></Dial>'
         "</Response>"
     )
     return {
