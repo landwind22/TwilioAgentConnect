@@ -6,6 +6,7 @@ High-stakes Twilio Agent Connect (TAC) & ConversationRelay Voice AI platform for
 - **Command Center & Call Simulator**: https://aegis-voice-five.vercel.app
 - **FastAPI + TAC Runtime (Fluid Compute ASGI WebSockets)**: https://aegis-voice-api.vercel.app (`wss://aegis-voice-api.vercel.app/ws/conversation-relay`)
 - *Hosting note:* Vercel Hobby Fluid Compute caps single WebSocket connections at 300s, runs ephemeral `/tmp` SQLite, and keeps in-memory hot state / ops fanout / drain state per instance (public judge demo intentionally leaves `/api/*` and `/ws/ops` open without `OPERATOR_API_KEY`). To redeploy on Vercel, set backend env vars `APP_ENV=local`, `LLM_PROVIDER=mock`, `DATABASE_URL=sqlite:////tmp/aegis_voice.db` (four slashes), `TWILIO_VALIDATE_SIGNATURE=false`, `ALLOWED_ORIGINS=<frontend-url>`, `TWILIO_PUBLIC_DOMAIN=<backend-url>` and frontend env vars `APP_ENV=local`, `NEXT_PUBLIC_API_URL=<backend-url>`, `BACKEND_INTERNAL_URL=<backend-url>`, `OPS_TRUST_PROXY_HEADERS=true`. For long-lived multi-instance production telephony, deploy the AWS Fargate + Valkey + RDS PostgreSQL blueprint in `infra/aws/terraform/`.
+- *What you may see on the live demo:* a new call or handoff can be missing from one refresh and present in the next, because each backend instance has its own database. Set `DATABASE_URL` (PostgreSQL) and `REDIS_URL` on the backend project to share them, or run `./scripts/demo.sh` locally, where one process holds everything.
 
 Grounded in Twilio's December 2026 Voice AI Reference Architecture:
 1. **Agentic where you can, deterministic where you must** — the LLM owns open conversation; a server-side finite-state machine (`GuardrailEngine`) owns disclosures, identity verification, and escalations.
@@ -178,6 +179,8 @@ curl -X POST "https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/C
   --data-urlencode "From=${TWILIO_PHONE_NUMBER}" \
   --data-urlencode "Twiml=<Response><Dial><Conference>aegis-handoff-CAXXXXXXXX</Conference></Dial></Response>"
 ```
+
+   **When you upgrade from a release that named rooms after the handoff:** finish the waiting handoffs first. A caller who was transferred before the upgrade stays in `aegis-handoff-{handoff_id}`, but the Desk now shows `aegis-handoff-{CallSid}`. To reach that caller after the upgrade, use the command above with the handoff ID (`HO-...`) from the case.
 
 5. During a total database outage or Lambda failover (`failover_lambda_url`), the Desk has no row for the call. Find the caller's `CallSid` in the Twilio Console call logs and join `aegis-handoff-{CallSid}` directly.
 
