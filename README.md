@@ -180,7 +180,7 @@ curl -X POST "https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/C
   --data-urlencode "Twiml=<Response><Dial><Conference>aegis-handoff-CAXXXXXXXX</Conference></Dial></Response>"
 ```
 
-   **When you upgrade from a release that named rooms after the handoff:** finish the waiting handoffs first. A caller who was transferred before the upgrade stays in `aegis-handoff-{handoff_id}`, but the Desk now shows `aegis-handoff-{CallSid}`. To reach that caller after the upgrade, use the command above with the handoff ID (`HO-...`) from the case.
+   **When you upgrade from a release that named rooms after the handoff:** finish the waiting handoffs first. A caller who was transferred before the upgrade stays in `aegis-handoff-{handoff_id}`, but the Desk now shows `aegis-handoff-{CallSid}`. To reach that caller after the upgrade, use the command above with the handoff ID (`HO-...`) from the case. If claiming the case rings the specialist, hang up that call first, because it leads to the new, empty room.
 
 5. During a total database outage or Lambda failover (`failover_lambda_url`), the Desk has no row for the call. Find the caller's `CallSid` in the Twilio Console call logs and join `aegis-handoff-{CallSid}` directly.
 
