@@ -1206,10 +1206,11 @@ class TurnOrchestrator:
             packet = self._pending_handoff_packet
             if not self._handoff_queued:
                 try:
-                    await asyncio.wait_for(
+                    packet = await asyncio.wait_for(
                         self._shield_from_barge_in(self._handoff.queue(packet)),
                         timeout=HANDOFF_QUEUE_BUDGET_SECONDS,
                     )
+                    self._pending_handoff_packet = packet
                     self._handoff_queued = True
                 except Exception as exc:
                     # Twilio posts handoffData back to /webhooks/handoff, which queues it again.

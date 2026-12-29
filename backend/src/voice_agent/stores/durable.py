@@ -513,7 +513,9 @@ class DurableStore(Protocol):
 
     async def save_handoff(self, handoff: dict[str, Any]) -> None: ...
 
-    async def save_handoff_if_absent(self, handoff: dict[str, Any], audit: AuditEvent) -> bool: ...
+    async def save_handoff_if_absent(self, handoff: dict[str, Any], audit: AuditEvent) -> bool:
+        """Refuses a second open handoff for the same call."""
+        ...
 
     async def update_handoff_status(
         self,
@@ -1021,6 +1023,12 @@ class SQLiteDurableStore:
 
     async def save_handoff_if_absent(self, handoff: dict[str, Any], audit: AuditEvent) -> bool:
         async with self._transaction() as conn:
+            waiting = await conn.execute(
+                "SELECT 1 FROM handoffs WHERE call_sid = ? AND status <> 'RESOLVED'",
+                (handoff["call_sid"],),
+            )
+            if await waiting.fetchone() is not None:
+                return False
             now = _utcnow_iso()
             cursor = await conn.execute(
                 """
@@ -1644,6 +1652,15 @@ class PostgresDurableStore:
         pool = await self._get_pool()
         now = _utcnow_iso()
         async with pool.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", handoff["call_sid"]
+            )
+            waiting = await conn.fetchval(
+                "SELECT 1 FROM handoffs WHERE call_sid = $1 AND status <> 'RESOLVED'",
+                handoff["call_sid"],
+            )
+            if waiting is not None:
+                return False
             inserted = await conn.fetchval(
                 """
                 INSERT INTO handoffs (

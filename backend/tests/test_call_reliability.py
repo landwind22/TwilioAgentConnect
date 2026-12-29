@@ -518,6 +518,40 @@ def test_transfer_joins_a_handoff_that_was_queued_after_setup() -> None:
     assert _briefing(end)["handoff_id"] == row["handoff_id"]
 
 
+def test_transfer_joins_the_open_case_even_when_the_first_lookup_fails() -> None:
+    app = _app()
+    with TestClient(app) as client, client.websocket_connect(RELAY) as ws:
+        _start(ws, "CA_JOIN")
+        client.post("/webhooks/handoff", data={"CallSid": "CA_JOIN"})
+        (waiting,) = client.get("/api/handoffs").json()["handoffs"]
+        get_open_handoff = app.state.durable.get_open_handoff
+
+        async def _fail_once(_: str) -> None:
+            app.state.durable.get_open_handoff = get_open_handoff
+            raise OSError("database unavailable")
+
+        app.state.durable.get_open_handoff = _fail_once
+        client.post("/api/calls/CA_JOIN/force-handoff")
+        briefing = _briefing(receive_turn_frames(ws)[1])
+        handoffs = client.get("/api/handoffs").json()["handoffs"]
+    assert briefing["handoff_id"] == waiting["handoff_id"]
+    assert len(handoffs) == 1
+
+
+def test_caller_waits_in_the_room_of_the_case_that_is_already_open() -> None:
+    with TestClient(_app()) as client:
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_ROOM")
+            opened = _briefing(_say(ws, "let me talk to a human")[1])
+        unsaved = json.dumps({**opened, "handoff_id": "HO-UNSAVED"})
+        twiml = client.post(
+            "/webhooks/handoff", data={"CallSid": "CA_ROOM", "HandoffData": unsaved}
+        ).text
+        handoffs = client.get("/api/handoffs").json()["handoffs"]
+    assert [h["handoff_id"] for h in handoffs] == [opened["handoff_id"]]
+    assert _room(twiml) == f"aegis-handoff-{opened['handoff_id']}"
+
+
 def test_operator_transfer_does_not_wait_on_the_reply_that_is_also_transferring() -> None:
     app = _app()
     with TestClient(app) as client:

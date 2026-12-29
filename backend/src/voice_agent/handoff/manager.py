@@ -115,7 +115,8 @@ class HandoffManager:
             created_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         )
 
-    async def queue(self, packet: HandoffPacket) -> None:
+    async def queue(self, packet: HandoffPacket) -> HandoffPacket:
+        """Returns the case the caller waits under, which another connection may have opened."""
         record = {
             "handoff_id": packet.handoff_id,
             "call_sid": packet.call_sid,
@@ -135,6 +136,8 @@ class HandoffManager:
         )
         if await self._durable.save_handoff_if_absent(record, audit):
             await self._ops_bus.publish("handoff_created", record)
+            return packet
+        return await self.open_packet(packet.call_sid) or packet
 
     async def open_packet(self, call_sid: str) -> HandoffPacket | None:
         handoff = await self._durable.get_open_handoff(call_sid)
@@ -158,8 +161,7 @@ class HandoffManager:
             recent_turns=list(detail.get("turns") or []),
             handoff_id=call_sid,
         )
-        await self.queue(packet)
-        return packet
+        return await self.queue(packet)
 
     @staticmethod
     def parse_packet(handoff_data: str) -> HandoffPacket | None:

@@ -342,7 +342,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         try:
             async with asyncio.timeout(HANDOFF_WEBHOOK_BUDGET_SECONDS):
-                await app.state.handoff_manager.queue(packet)
+                packet = await app.state.handoff_manager.queue(packet)
                 await app.state.lifecycle.end_call(
                     packet.call_sid, "Caller moved to the specialist queue.", status="HANDOFF"
                 )
