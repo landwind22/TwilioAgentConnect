@@ -461,7 +461,7 @@ async def test_coderabbit_fixes_conditional_claim_and_seed_gating() -> None:
         first = client.post("/api/handoffs/HO-RACE-1/claim", json={"supervisor_name": "Alice"})
         second = client.post("/api/handoffs/HO-RACE-1/claim", json={"supervisor_name": "Bob"})
         assert first.status_code == 200
-        assert first.json()["conference_room"] == "aegis-handoff-HO-RACE-1"
+        assert first.json()["conference_room"] == "aegis-handoff-CA_RACE"
         assert second.status_code == 409
 
 

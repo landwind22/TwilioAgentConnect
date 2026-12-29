@@ -63,6 +63,7 @@ export default function CommandCenterPage() {
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [handoffs, setHandoffs] = useState<HandoffRecord[]>([]);
+  const [handoffsLoaded, setHandoffsLoaded] = useState(false);
   const [scenarios, setScenarios] = useState<EvalScenarioMeta[]>([]);
   const [loadingScenarios, setLoadingScenarios] = useState(false);
   const [evalRuns, setEvalRuns] = useState<EvalRunReport[]>([]);
@@ -211,6 +212,7 @@ export default function CommandCenterPage() {
       setLoadingCalls(false);
       setSelectedDetail(null);
       setHandoffs([]);
+      setHandoffsLoaded(false);
       setLoadingDetail(false);
       setDetailError(null);
       setPendingHandoffSid(null);
@@ -288,6 +290,7 @@ export default function CommandCenterPage() {
       setStatus(sys);
       setCalls(callRes.calls);
       setHandoffs(hoRes.handoffs);
+      setHandoffsLoaded(true);
       setEvalRuns(runRes.runs);
       setError(null);
       setLoadingCalls(false);
@@ -657,6 +660,7 @@ export default function CommandCenterPage() {
     setLoadingDetail(false);
     setDetailError(null);
     setHandoffs([]);
+    setHandoffsLoaded(false);
     setSupervisorName(DEFAULT_SUPERVISOR);
     setScenarios([]);
     setEvalRuns([]);
@@ -940,6 +944,7 @@ export default function CommandCenterPage() {
           {activeTab === "handoffs" && (
             <HandoffDesk
               handoffs={handoffs}
+              loaded={handoffsLoaded}
               pendingActions={pendingActions}
               supervisorName={supervisorName}
               onSupervisorNameChange={setSupervisorName}

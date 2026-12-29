@@ -30,7 +30,7 @@ flowchart LR
     Runtime --> Durable["PostgreSQL / SQLite<br/>(Transcripts + Immutable Audit)"]
     Runtime --> Mem["Twilio Conversation Memory"]
     Runtime --> Intel["Conversation Intelligence<br/>(Compliance 0-100 + Signals)"]
-    Twilio -- "POST /webhooks/handoff" --> Conf["Isolated Conference Room<br/>aegis-handoff-{handoff_id}"]
+    Twilio -- "POST /webhooks/handoff" --> Conf["Isolated Conference Room<br/>aegis-handoff-{CallSid}"]
     Runtime -- "WSS /ws/ops" --> Console["Next.js 15 Command Center<br/>(Ops + Handoffs + Voice Sim + Evals)"]
 ```
 
@@ -62,7 +62,7 @@ sequenceDiagram
     T->>R: prompt (exceeds $2,500 limit)
     R->>S: Queue redacted HandoffPacket + Intelligence
     R-->>T: end (handoffData)
-    T->>S: Dial isolated Conference aegis-handoff-HO-...
+    T->>S: Dial isolated Conference aegis-handoff-CA...
 ```
 
 ## 60-Second Judge Quickstart (Zero API Keys)
@@ -90,7 +90,7 @@ See [DEVPOST.md](DEVPOST.md) for the full Devpost submission write-up, judging r
 | **Conversation Memory** | Canonical cross-session caller observations (PII-scrubbed) | `backend/src/voice_agent/memory/conversation_memory.py` |
 | **Conversation Intelligence** | Compliance score (`0–100`), risk signals, sentiment, redacted summary | `backend/src/voice_agent/intelligence/analyzer.py` |
 | **Lookup v2 & Verify v2** | SIM-swap / line-type risk scoring & OTP verification | `backend/src/voice_agent/services/twilio_trust.py` |
-| **`<Dial><Conference>` Warm Handoff** | Isolated rooms (`aegis-handoff-{id}`) + `409` claim concurrency | `backend/src/voice_agent/handoff/manager.py`, `backend/src/voice_agent/api/routes.py` |
+| **`<Dial><Conference>` Warm Handoff** | Isolated rooms (`aegis-handoff-{CallSid}`) + `409` claim concurrency | `backend/src/voice_agent/handoff/manager.py`, `backend/src/voice_agent/api/routes.py` |
 
 ## Quickstart (Zero-Docker Local Mode)
 
@@ -166,7 +166,7 @@ Set credentials in `backend/.env`:
 Point your Twilio Voice number webhook to `POST https://<your-domain>/twiml` and its fallback URL ("A call comes in" fails) to the Terraform output `failover_lambda_url` (or an API Gateway/signature-validating wrapper in front of `aws_lambda_function.twiml_failover`).
 
 ### Warm Handoff Specialist Conference Join
-1. When a call escalates, Twilio posts `HandoffData` to `POST /webhooks/handoff`. The caller waits in an isolated `<Conference>` named `aegis-handoff-{handoff_id}`. Calls that reach `POST /twiml` while the runtime is draining, and relay sessions that fail without a briefing, wait in `aegis-handoff-{CallSid}` and appear in the Handoff Desk when the durable store is reachable.
+1. When a call escalates, Twilio posts `HandoffData` to `POST /webhooks/handoff`. The caller waits in an isolated `<Conference>` named `aegis-handoff-{CallSid}`, and the Handoff Desk shows the same name. Calls that reach `POST /twiml` while the runtime is draining, and relay sessions that fail without a briefing, wait in the same kind of room and appear in the Handoff Desk when the durable store is reachable.
 2. In the **Handoff Desk** tab, click **Claim Handoff** (calls `POST /api/handoffs/{handoff_id}/claim`; duplicate claims return HTTP `409 Conflict`).
 3. If `TWILIO_PHONE_NUMBER` and `TWILIO_SPECIALIST_PHONE` are set, the claim rings the specialist into that room. Twilio reports the result to `/webhooks/specialist-status/{handoff_id}/{attempt}`. If the call fails, is busy or is not answered, the card offers to call again. Voicemail counts as an answer.
 4. If either number is missing, or the dial fails, join the displayed room yourself with Twilio Flex/TaskRouter or the REST API:
@@ -176,7 +176,7 @@ curl -X POST "https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/C
   -u "${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}" \
   --data-urlencode "To=${TWILIO_SPECIALIST_PHONE}" \
   --data-urlencode "From=${TWILIO_PHONE_NUMBER}" \
-  --data-urlencode "Twiml=<Response><Dial><Conference>aegis-handoff-HO-XXXXXXXX</Conference></Dial></Response>"
+  --data-urlencode "Twiml=<Response><Dial><Conference>aegis-handoff-CAXXXXXXXX</Conference></Dial></Response>"
 ```
 
 5. During a total database outage or Lambda failover (`failover_lambda_url`), the Desk has no row for the call. Find the caller's `CallSid` in the Twilio Console call logs and join `aegis-handoff-{CallSid}` directly.

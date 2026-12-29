@@ -169,7 +169,7 @@ def _with_dial_details(handoff: dict[str, Any], request: Request) -> dict[str, A
     return {
         **handoff,
         "dial_status": dial_status,
-        "conference_room": conference_room(handoff["handoff_id"]),
+        "conference_room": conference_room(handoff["call_sid"]),
     }
 
 
@@ -192,7 +192,7 @@ async def claim_handoff(
                 detail="Handoff is no longer in QUEUED status.",
             )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Handoff not found.")
-    await _ring_specialist(handoff_id, request)
+    await _ring_specialist(handoff_id, updated["call_sid"], request)
     current: dict[str, Any] = await durable.get_handoff(handoff_id) or updated
     return _with_dial_details(current, request)
 
@@ -200,9 +200,10 @@ async def claim_handoff(
 @router.post("/handoffs/{handoff_id}/dial")
 async def dial_specialist_again(handoff_id: str, request: Request) -> dict[str, Any]:
     durable = request.app.state.durable
-    if await durable.get_handoff(handoff_id) is None:
+    handoff = await durable.get_handoff(handoff_id)
+    if handoff is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Handoff not found.")
-    if not await _ring_specialist(handoff_id, request):
+    if not await _ring_specialist(handoff_id, handoff["call_sid"], request):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Only a claimed handoff whose specialist has not been called can be dialed.",
@@ -210,12 +211,12 @@ async def dial_specialist_again(handoff_id: str, request: Request) -> dict[str, 
     return _with_dial_details(await durable.get_handoff(handoff_id), request)
 
 
-async def _ring_specialist(handoff_id: str, request: Request) -> bool:
+async def _ring_specialist(handoff_id: str, call_sid: str, request: Request) -> bool:
     state = request.app.state
     attempt = await state.durable.reserve_handoff_dial(handoff_id)
     if attempt is None:
         return False
-    outcome = await state.specialist_dialer.dial(handoff_id, attempt)
+    outcome = await state.specialist_dialer.dial(handoff_id, call_sid, attempt)
     if outcome == DIAL_RESERVED:
         handoff = await state.durable.get_handoff(handoff_id)
     else:

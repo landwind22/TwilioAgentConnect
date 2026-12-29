@@ -120,6 +120,13 @@ def _wait_until(check: Any, timeout: float = 3.0) -> None:
         time.sleep(0.02)
 
 
+def _room_on_desk(client: TestClient, handoff: dict[str, Any]) -> str:
+    claim = client.post(
+        f"/api/handoffs/{handoff['handoff_id']}/claim", json={"supervisor_name": "Alice"}
+    )
+    return str(claim.json()["conference_room"])
+
+
 def _room(twiml: str) -> str:
     conference = ET.fromstring(twiml).find(".//Conference")
     assert conference is not None and conference.text
@@ -357,8 +364,8 @@ def test_database_outage_mid_call_still_reaches_a_specialist(
         client.post("/webhooks/handoff", data=form)
         queued = client.get("/api/handoffs").json()["handoffs"]
         assert [h["handoff_id"] for h in queued] == [_briefing(end)["handoff_id"]]
-        assert room == f"aegis-handoff-{queued[0]['handoff_id']}"
         assert client.get("/api/calls/CA_OUTAGE").json()["status"] == "HANDOFF"
+        assert room == _room_on_desk(client, queued[0]) == "aegis-handoff-CA_OUTAGE"
 
 
 def test_relay_failure_puts_the_caller_on_the_desk_with_what_was_done() -> None:
@@ -371,7 +378,7 @@ def test_relay_failure_puts_the_caller_on_the_desk_with_what_was_done() -> None:
         form = {"CallSid": "CA_FAILED", "SessionStatus": "failed", "ErrorCode": "64105"}
         room = _room(client.post("/webhooks/handoff", data=form).text)
         (handoff,) = client.get("/api/handoffs").json()["handoffs"]
-        assert room == f"aegis-handoff-{handoff['handoff_id']}" == "aegis-handoff-CA_FAILED"
+        assert room == _room_on_desk(client, handoff) == "aegis-handoff-CA_FAILED"
         assert handoff["packet"]["customer_name"] == "Maya Lin"
         assert handoff["packet"]["verification_status"] == "VERIFIED"
         assert handoff["packet"]["executed_actions"] == ["freeze_card succeeded"]
@@ -405,7 +412,7 @@ def test_transfer_survives_a_socket_that_drops_before_twilio_hears_about_it() ->
         )
         (row,) = client.get("/api/handoffs").json()["handoffs"]
         call = client.get("/api/calls/CA_LOST_END").json()
-    assert room == f"aegis-handoff-{row['handoff_id']}"
+        assert room == _room_on_desk(client, row)
     assert row["handoff_id"] == _briefing(promised)["handoff_id"]
     assert (call["status"], call["guardrail"]["identity_verified"]) == ("HANDOFF", True)
 
@@ -538,18 +545,26 @@ def test_transfer_joins_the_open_case_even_when_the_first_lookup_fails() -> None
     assert len(handoffs) == 1
 
 
-def test_caller_waits_in_the_room_of_the_case_that_is_already_open() -> None:
-    with TestClient(_app()) as client:
+@pytest.mark.parametrize("database_up", [True, False])
+def test_caller_waits_in_the_room_that_the_desk_shows_for_the_call(database_up: bool) -> None:
+    app = _app()
+    with TestClient(app) as client:
+
+        async def _unavailable(*_: Any) -> None:
+            raise OSError("database unavailable")
+
         with client.websocket_connect(RELAY) as ws:
             _start(ws, "CA_ROOM")
             opened = _briefing(_say(ws, "let me talk to a human")[1])
+        if not database_up:
+            app.state.durable.save_handoff_if_absent = _unavailable
         unsaved = json.dumps({**opened, "handoff_id": "HO-UNSAVED"})
         twiml = client.post(
             "/webhooks/handoff", data={"CallSid": "CA_ROOM", "HandoffData": unsaved}
         ).text
-        handoffs = client.get("/api/handoffs").json()["handoffs"]
-    assert [h["handoff_id"] for h in handoffs] == [opened["handoff_id"]]
-    assert _room(twiml) == f"aegis-handoff-{opened['handoff_id']}"
+        (handoff,) = client.get("/api/handoffs").json()["handoffs"]
+        assert handoff["handoff_id"] == opened["handoff_id"]
+        assert _room(twiml) == _room_on_desk(client, handoff)
 
 
 def test_operator_transfer_does_not_wait_on_the_reply_that_is_also_transferring() -> None:
@@ -722,8 +737,21 @@ def test_failed_freeze_transfers_even_when_its_audit_entry_cannot_be_saved() -> 
     assert _briefing(frames[-1])["reason_code"] == "runtime_error"
 
 
-def test_reconnect_during_a_card_freeze_goes_to_a_specialist() -> None:
+@pytest.mark.parametrize("line_drops_as_the_freeze_starts", [False, True])
+def test_reconnect_during_a_card_freeze_goes_to_a_specialist(
+    monkeypatch: pytest.MonkeyPatch, line_drops_as_the_freeze_starts: bool
+) -> None:
     app = _app()
+    run_tool = TurnOrchestrator._run_and_record_tool
+    closing: list[asyncio.Task[None]] = []
+
+    def _drop_line_first(self: TurnOrchestrator, turn: Any, spec: Any, args: Any) -> Any:
+        if spec.mutates:
+            closing.append(asyncio.create_task(self.close(terminal=False)))
+        return run_tool(self, turn, spec, args)
+
+    if line_drops_as_the_freeze_starts:
+        monkeypatch.setattr(TurnOrchestrator, "_run_and_record_tool", _drop_line_first)
     with TestClient(app) as client, ExitStack() as sockets:
         freeze_started, reconnected = asyncio.Event(), asyncio.Event()
 
@@ -1197,7 +1225,7 @@ def test_simultaneous_redials_ring_the_specialist_once() -> None:
         rung: list[str] = []
         ringing = asyncio.Event()
 
-        async def _dial(handoff_id: str, _: int) -> str:
+        async def _dial(handoff_id: str, _call_sid: str, _attempt: int) -> str:
             rung.append(handoff_id)
             ringing.set()
             await asyncio.sleep(0.2)
@@ -1604,8 +1632,12 @@ async def test_handoff_is_not_saved_when_its_audit_entry_fails(failure: BaseExce
     connection = await store._get_conn()
     execute = connection.execute
 
+    lookups: list[asyncio.Task[Any]] = []
+
     async def _fail_audit(sql: str, *args: Any) -> Any:
         if "audit_events" in sql:
+            lookups.append(asyncio.create_task(store.get_open_handoff("CA_TX")))
+            await asyncio.sleep(0.05)
             raise failure
         return await execute(sql, *args)
 
@@ -1613,6 +1645,7 @@ async def test_handoff_is_not_saved_when_its_audit_entry_fails(failure: BaseExce
     with pytest.raises(type(failure)):
         await store.save_handoff_if_absent(handoff, audit)
     connection.execute = execute  # type: ignore[method-assign]
+    assert await lookups[0] is None
     await store.append_memory(MAYA, "Another writer commits.")
     assert await store.list_handoffs() == []
     assert await store.save_handoff_if_absent(handoff, audit) is None

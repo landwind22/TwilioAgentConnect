@@ -582,6 +582,13 @@ class SQLiteDurableStore:
                 await conn.rollback()
                 raise
 
+    @asynccontextmanager
+    async def _committed(self) -> AsyncIterator[aiosqlite.Connection]:
+        """For reads that must not see a write that can still be rolled back."""
+        conn = await self._get_conn()
+        async with self._write_lock:
+            yield conn
+
     async def init_schema(self, *, seed_demo: bool = True) -> None:
         async with self._transaction() as conn:
             await conn.executescript(_SQLITE_SCHEMA)
@@ -1129,30 +1136,30 @@ class SQLiteDurableStore:
         return await self.get_handoff(handoff_id) if cursor.rowcount else None
 
     async def get_handoff(self, handoff_id: str) -> dict[str, Any] | None:
-        conn = await self._get_conn()
-        row = await (
-            await conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (handoff_id,))
-        ).fetchone()
+        async with self._committed() as conn:
+            row = await (
+                await conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (handoff_id,))
+            ).fetchone()
         return _map_handoff(row) if row is not None else None
 
     async def get_open_handoff(self, call_sid: str) -> dict[str, Any] | None:
-        conn = await self._get_conn()
-        row = await (
-            await conn.execute(
-                """
-                SELECT * FROM handoffs WHERE call_sid = ? AND status <> 'RESOLVED'
-                ORDER BY created_at LIMIT 1
-                """,
-                (call_sid,),
-            )
-        ).fetchone()
+        async with self._committed() as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    SELECT * FROM handoffs WHERE call_sid = ? AND status <> 'RESOLVED'
+                    ORDER BY created_at LIMIT 1
+                    """,
+                    (call_sid,),
+                )
+            ).fetchone()
         return _map_handoff(row) if row is not None else None
 
     async def list_handoffs(self) -> list[dict[str, Any]]:
-        conn = await self._get_conn()
-        rows = await (
-            await conn.execute("SELECT * FROM handoffs ORDER BY created_at DESC")
-        ).fetchall()
+        async with self._committed() as conn:
+            rows = await (
+                await conn.execute("SELECT * FROM handoffs ORDER BY created_at DESC")
+            ).fetchall()
         return [_map_handoff(r) for r in rows]
 
     async def save_eval_run(self, eval_run: dict[str, Any]) -> None:

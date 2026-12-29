@@ -1825,13 +1825,17 @@ describe("Operator console never shows wrong or stale state", () => {
     expect(screen.getByRole("log")).toHaveTextContent("Welcome back.");
   });
 
-  it("marks a reply as interrupted when the answer to a PIN replaces it", async () => {
+  it.each([
+    ["with a closing frame", [{ type: "text", token: "", last: true }]],
+    ["without a closing frame", []],
+  ])("marks a reply as interrupted when a key press cuts it off, %s", async (_, closing) => {
     const { receive } = stubRelaySocket();
     await startSimulatedCall();
     quickPrompt(/Send prompt: Check my/);
     receive({ type: "text", token: "First, enter ", last: false });
-    fireEvent.click(screen.getByRole("button", { name: "DTMF 4" }));
     receive({ type: "text", token: "your PIN ", last: false });
+    fireEvent.click(screen.getByRole("button", { name: "DTMF 4" }));
+    closing.forEach(receive);
     receive({ type: "text", token: "Thank you, Maya.", last: true });
     expect(screen.getByText("Thank you, Maya.")).toBeInTheDocument();
     expect(screen.getByText("First, enter your PIN")).toBeInTheDocument();
@@ -2338,6 +2342,8 @@ describe("Operator console never shows wrong or stale state", () => {
     expect(screen.queryByRole("button", { name: /force handoff/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getAllByRole("button", { name: /handoff queue/i })[0]);
     expect(screen.queryByRole("button", { name: /claim handoff/i })).not.toBeInTheDocument();
+    expect(screen.queryByText("Queue is clear")).not.toBeInTheDocument();
+    expect(screen.getByText("The queue has not loaded yet")).toBeInTheDocument();
   });
 
   it("keeps a reported dial failure when the answer to the redial arrives after it", async () => {

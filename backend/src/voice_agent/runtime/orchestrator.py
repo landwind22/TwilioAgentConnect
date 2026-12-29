@@ -323,7 +323,7 @@ class TurnOrchestrator:
 
     async def _save_transfer_intent(self) -> None:
         """A reconnect that arrives before this connection closes reads the intent from here."""
-        if self._is_terminal_or_handoff():
+        if self._is_terminal_or_handoff() and self._unfinished_write is None:
             return
         try:
             await asyncio.wait_for(

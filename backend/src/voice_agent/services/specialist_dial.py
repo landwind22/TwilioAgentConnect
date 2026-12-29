@@ -39,14 +39,14 @@ class SpecialistDialer:
             return DIALS_ON_CLAIM
         return MANUAL_JOIN
 
-    async def dial(self, handoff_id: str, attempt: int) -> str:
+    async def dial(self, handoff_id: str, call_sid: str, attempt: int) -> str:
         """Returns DIAL_RESERVED when only Twilio's status callback can tell if the call exists."""
         if self.status == MANUAL_JOIN:
             return MANUAL_JOIN
         cfg = self._settings
         twiml = (
             '<Response><Dial><Conference beep="true">'
-            f"{conference_room(handoff_id)}</Conference></Dial></Response>"
+            f"{conference_room(call_sid)}</Conference></Dial></Response>"
         )
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:

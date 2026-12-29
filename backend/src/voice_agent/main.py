@@ -299,7 +299,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 packet = await app.state.handoff_manager.queue_without_briefing(
                     call_sid=call_sid, reason_code=reason_code, caller_masked=caller_masked
                 )
-                twiml = HandoffManager.conference_twiml(packet.handoff_id, packet.language)
+                twiml = HandoffManager.conference_twiml(packet.call_sid, packet.language)
                 await app.state.lifecycle.end_call(
                     call_sid, "Caller moved to the specialist queue.", status="HANDOFF"
                 )
@@ -354,7 +354,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 error_type=type(exc).__name__,
             )
         return Response(
-            content=HandoffManager.conference_twiml(packet.handoff_id, packet.language),
+            content=HandoffManager.conference_twiml(packet.call_sid, packet.language),
             media_type="application/xml",
         )
 
@@ -370,7 +370,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if handoff is not None:
             await app.state.ops_bus.publish(
-                "handoff_updated", {**handoff, "conference_room": conference_room(handoff_id)}
+                "handoff_updated",
+                {**handoff, "conference_room": conference_room(handoff["call_sid"])},
             )
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 

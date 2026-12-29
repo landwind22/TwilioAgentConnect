@@ -52,7 +52,7 @@ def test_high_value_dispute_emits_redacted_handoff_and_conference_twiml(
         assert webhook.status_code == 200
         assert "<Dial>" in webhook.text
         assert "<Conference" in webhook.text
-        assert f"aegis-handoff-{parsed['handoff_id']}" in webhook.text
+        assert f"aegis-handoff-{parsed['call_sid']}" in webhook.text
 
         handoffs = client.get("/api/handoffs").json()["handoffs"]
         assert len(handoffs) == 1

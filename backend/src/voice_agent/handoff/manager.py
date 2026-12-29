@@ -37,8 +37,9 @@ _SAY_ATTRIBUTES = {
 _UNSAFE_ROOM_CHARS_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
-def conference_room(handoff_id: str) -> str:
-    return f"aegis-handoff-{_UNSAFE_ROOM_CHARS_RE.sub('-', handoff_id)[:40]}"
+def conference_room(call_sid: str) -> str:
+    """Named after the call, so the caller and the desk agree even when the case was not saved."""
+    return f"aegis-handoff-{_UNSAFE_ROOM_CHARS_RE.sub('-', call_sid)[:40]}"
 
 
 def _recommend_next_step(reason_code: str) -> str:
@@ -172,7 +173,7 @@ class HandoffManager:
             return None
 
     @staticmethod
-    def conference_twiml(handoff_id: str, language: str = speech.DEFAULT_LANGUAGE) -> str:
+    def conference_twiml(call_sid: str, language: str = speech.DEFAULT_LANGUAGE) -> str:
         return (
             '<?xml version="1.0" encoding="UTF-8"?>'
             "<Response>"
@@ -180,7 +181,7 @@ class HandoffManager:
             f"{speech.HANDOFF_ANNOUNCEMENT.text(language)}</Say>"
             "<Dial>"
             '<Conference beep="false" endConferenceOnExit="true">'
-            f"{conference_room(handoff_id)}</Conference>"
+            f"{conference_room(call_sid)}</Conference>"
             "</Dial>"
             "</Response>"
         )

@@ -278,6 +278,7 @@ export function useRelaySimulator(
   const spokenBufferRef = useRef("");
   const canInterruptRef = useRef(false);
   const interruptedRef = useRef(false);
+  const keyPressedRef = useRef(false);
   const onAssistantClauseRef = useRef(options?.onAssistantClause);
   onAssistantClauseRef.current = options?.onAssistantClause;
   const onReplyCutOffRef = useRef(options?.onReplyCutOff);
@@ -307,6 +308,7 @@ export function useRelaySimulator(
     (change: Partial<SimulatorMessage>) => {
       assistantTextRef.current = "";
       spokenBufferRef.current = "";
+      keyPressedRef.current = false;
       updateCanInterrupt(false);
       setMessages((prev) => updateReply(prev, change));
     },
@@ -390,15 +392,18 @@ export function useRelaySimulator(
           const token = String(payload.token ?? "");
           const last = Boolean(payload.last);
           // A streamed reply ends with an empty last:true frame. A PIN answer is one last:true frame
-          // with text, and it replaces a reply that the keys cut off.
+          // with text, and it replaces a reply that the keys cut off. An empty last:true frame that
+          // directly follows a key press means that the key cut the reply off.
           const wholeAnswer = last && token !== "";
+          const cutOffByKey = last && token === "" && keyPressedRef.current;
           if (interruptedRef.current && !wholeAnswer) return;
           interruptedRef.current = false;
-          if (wholeAnswer && assistantTextRef.current) {
+          if ((wholeAnswer || cutOffByKey) && assistantTextRef.current) {
             stopReply(INTERRUPTED);
             onReplyCutOffRef.current?.();
           }
           if (token) {
+            keyPressedRef.current = false;
             assistantTextRef.current += token;
             spokenBufferRef.current += token;
             while (true) {
@@ -514,6 +519,7 @@ export function useRelaySimulator(
       if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
       const payload = { type: "dtmf", digit };
       socketRef.current.send(JSON.stringify(payload));
+      keyPressedRef.current = true;
       const shownDigit = /\d/.test(digit) ? "•" : digit;
       pushFrame("outbound", "dtmf", { ...payload, digit: shownDigit });
       setMessages((prev) =>

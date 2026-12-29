@@ -11,6 +11,7 @@ export type HandoffAction = "claim" | "dial" | "resolve";
 
 interface HandoffDeskProps {
   handoffs: HandoffRecord[];
+  loaded?: boolean;
   pendingActions: Readonly<Record<string, HandoffAction>>;
   supervisorName: string;
   onSupervisorNameChange: (name: string) => void;
@@ -37,6 +38,7 @@ function statusTone(status: HandoffRecord["status"]): BadgeTone {
 
 export const HandoffDesk = memo(function HandoffDesk({
   handoffs,
+  loaded = true,
   pendingActions,
   supervisorName,
   onSupervisorNameChange,
@@ -51,7 +53,7 @@ export const HandoffDesk = memo(function HandoffDesk({
   const busy = pendingAction !== undefined;
   const activeRoom =
     active?.status === "CLAIMED"
-      ? active.conference_room ?? `aegis-handoff-${active.handoff_id}`
+      ? active.conference_room ?? `aegis-handoff-${active.call_sid}`
       : null;
   const { copiedId, copyError, copyAnnouncement, copy } = useClipboardFeedback(active?.handoff_id);
 
@@ -76,11 +78,18 @@ export const HandoffDesk = memo(function HandoffDesk({
         >
           <h1 className="text-[15px] font-semibold tracking-tight">Handoff Queue</h1>
           <span className="font-mono-tech text-[11px]" style={{ color: "var(--text-secondary)" }}>
-            {handoffs.length} total
+            {loaded ? `${handoffs.length} total` : "Not loaded"}
           </span>
         </div>
 
-        {handoffs.length === 0 ? (
+        {!loaded ? (
+          <div className="space-y-2 p-4" aria-busy="true">
+            <p className="text-[13px] font-medium">The queue has not loaded yet</p>
+            <p className="text-[12px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              Waiting cases appear here as soon as the server answers.
+            </p>
+          </div>
+        ) : handoffs.length === 0 ? (
           <div className="space-y-2 p-4">
             <UserCheck
               className="h-5 w-5"
