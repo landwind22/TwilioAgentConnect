@@ -10,13 +10,16 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 logger = structlog.get_logger(__name__)
-HandoffHandler = Callable[[str], Awaitable[None]]
+HandoffHandler = Callable[[str], Awaitable[bool]]
+# Longer than a transfer takes while both the database and the session store hang.
+HANDOFF_BUDGET_SECONDS = 8.0
 HANDOFF_CMD_CHANNEL = "aegis:cmd:handoff"
 
 
 class DrainController:
     def __init__(self, redis_url: str = "", command_timeout_seconds: float = 3.0) -> None:
         self._draining = False
+        self._resume_task: asyncio.Task[None] | None = None
         self._active_handlers: dict[str, HandoffHandler] = {}
         self._idle_event = asyncio.Event()
         self._idle_event.set()
@@ -47,6 +50,7 @@ class DrainController:
 
     async def close(self) -> None:
         self._closing = True
+        self._stop_resume_timer()
         task = self._listener_task
         self._listener_task = None
         if task is not None:
@@ -102,9 +106,8 @@ class DrainController:
         handler = self._active_handlers.get(call_sid)
         if handler is None:
             return False
-        ok = True
         try:
-            await handler(reason_code)
+            ok = await handler(reason_code)
         except Exception as exc:
             ok = False
             logger.warning("remote_handoff_handler_failed", call_sid=call_sid, error=str(exc))
@@ -138,10 +141,29 @@ class DrainController:
         if not self._active_handlers:
             self._idle_event.set()
 
+    def _stop_resume_timer(self) -> None:
+        if self._resume_task is not None:
+            self._resume_task.cancel()
+            self._resume_task = None
+
     def start_drain(self) -> None:
+        self._stop_resume_timer()
         self._draining = True
 
+    def start_temporary_drain(
+        self, seconds: float, on_resume: Callable[[], Awaitable[None]]
+    ) -> None:
+        self.start_drain()
+
+        async def _resume() -> None:
+            await asyncio.sleep(seconds)
+            self._draining = False
+            await on_resume()
+
+        self._resume_task = asyncio.create_task(_resume())
+
     def cancel_drain(self) -> None:
+        self._stop_resume_timer()
         self._draining = False
 
     async def trigger_handoff(
@@ -149,8 +171,7 @@ class DrainController:
     ) -> bool:
         handler = self._active_handlers.get(call_sid)
         if handler is not None:
-            await handler(reason_code)
-            return True
+            return await handler(reason_code)
         if self._redis is None:
             return False
         reply_channel = f"aegis:cmd:handoff:reply:{uuid.uuid4().hex}"
@@ -185,7 +206,7 @@ class DrainController:
         return False
 
     async def wait_or_handoff(
-        self, timeout_seconds: float, handoff_timeout_seconds: float = 5.0
+        self, timeout_seconds: float, handoff_timeout_seconds: float = HANDOFF_BUDGET_SECONDS
     ) -> int:
         """Wait for active calls to finish naturally; warm-handoff any survivors within a bounded phase."""
         self.start_drain()

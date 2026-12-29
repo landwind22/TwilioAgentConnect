@@ -200,7 +200,7 @@ resource "aws_lb_target_group" "runtime" {
   deregistration_delay = 120
 
   health_check {
-    path                = "/health/ready"
+    path                = "/health/accepting"
     healthy_threshold   = 2
     unhealthy_threshold = 2
     interval            = 10
@@ -361,6 +361,8 @@ resource "aws_ecs_task_definition" "runtime" {
       { name = "APP_ENV", value = "production" },
       { name = "REGION", value = "us1" },
       { name = "TWILIO_ACCOUNT_SID", value = var.twilio_account_sid },
+      { name = "TWILIO_PHONE_NUMBER", value = var.twilio_phone_number },
+      { name = "TWILIO_SPECIALIST_PHONE", value = var.twilio_specialist_phone },
       { name = "TWILIO_VALIDATE_SIGNATURE", value = "true" },
       { name = "TWILIO_PUBLIC_DOMAIN", value = var.twilio_public_domain },
       { name = "ALLOWED_ORIGINS", value = var.allowed_origins },

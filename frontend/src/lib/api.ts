@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { maskSensitiveText } from "./redaction";
 import type {
   CallDetail,
   CallSummary,
@@ -35,6 +36,20 @@ export class ApiError extends Error {
   }
 }
 
+function readDetail(body: string): string | null {
+  try {
+    const detail = (JSON.parse(body) as { detail?: unknown } | null)?.detail;
+    return typeof detail === "string" && detail ? detail : null;
+  } catch {
+    return null;
+  }
+}
+
+async function toApiError(res: Response): Promise<ApiError> {
+  const body = await res.text().catch(() => "");
+  return new ApiError(res.status, readDetail(body) ?? `${res.status}: ${body || res.statusText}`);
+}
+
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const proxyPath = `/api/ops${path.replace(/^\/api/, "")}`;
   const res = await fetch(proxyPath, {
@@ -46,8 +61,7 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
     cache: "no-store",
   });
   if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new ApiError(res.status, `${res.status}: ${detail || res.statusText}`);
+    throw await toApiError(res);
   }
   return (await res.json()) as T;
 }
@@ -62,8 +76,7 @@ async function fetchAuthJson<T>(init?: RequestInit): Promise<T> {
     cache: "no-store",
   });
   if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new ApiError(res.status, `${res.status}: ${detail || res.statusText}`);
+    throw await toApiError(res);
   }
   return (await res.json()) as T;
 }
@@ -100,6 +113,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ supervisor_name: supervisorName }),
     }),
+  dialSpecialist: (handoffId: string) =>
+    fetchJson<HandoffRecord>(`/api/handoffs/${encodeURIComponent(handoffId)}/dial`, {
+      method: "POST",
+    }),
   resolveHandoff: (handoffId: string) =>
     fetchJson<HandoffRecord>(`/api/handoffs/${encodeURIComponent(handoffId)}/resolve`, {
       method: "POST",
@@ -109,7 +126,11 @@ export const api = {
   listEvalRuns: () => fetchJson<{ runs: EvalRunReport[] }>("/api/evals/runs"),
   runEvalSuite: () => fetchJson<EvalRunReport>("/api/evals/run", { method: "POST" }),
   setDrain: (draining: boolean) =>
-    fetchJson<{ draining: boolean; active_calls: number }>("/api/admin/drain", {
+    fetchJson<{
+      draining: boolean;
+      active_calls: number;
+      resumes_in_seconds?: number | null;
+    }>("/api/admin/drain", {
       method: "POST",
       body: JSON.stringify({ draining }),
     }),
@@ -212,6 +233,7 @@ export function useOpsStream(
 export interface SimulatorMessage {
   id: string;
   role: "user" | "assistant" | "system";
+  title: string;
   text: string;
   interrupted?: boolean;
   streaming?: boolean;
@@ -224,13 +246,28 @@ export interface StartCallConfig {
   initialLanguage?: string;
 }
 
+type NewMessage = Omit<SimulatorMessage, "id">;
+
+function appendMessage(messages: SimulatorMessage[], message: NewMessage): SimulatorMessage[] {
+  const id = `msg_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
+  return [...messages, { id, ...message }];
+}
+
+function updateReply(
+  messages: SimulatorMessage[],
+  change: Partial<SimulatorMessage>,
+): SimulatorMessage[] {
+  return messages.map((message) => (message.streaming ? { ...message, ...change } : message));
+}
+
+const INTERRUPTED: Partial<SimulatorMessage> = { streaming: false, interrupted: true };
+
 export function useRelaySimulator(
   onCallStarted?: (callSid: string) => void,
-  options?: { onAssistantClause?: (clause: string) => void },
+  options?: { onAssistantClause?: (clause: string) => void; onReplyCutOff?: () => void },
 ) {
   const socketRef = useRef<WebSocket | null>(null);
   const [connected, setConnected] = useState(false);
-  const [streaming, setStreaming] = useState(false);
   const [canInterrupt, setCanInterrupt] = useState(false);
   const [callSid, setCallSid] = useState<string | null>(null);
   const [messages, setMessages] = useState<SimulatorMessage[]>([]);
@@ -239,15 +276,13 @@ export function useRelaySimulator(
   const [handoffData, setHandoffData] = useState<string | null>(null);
   const assistantTextRef = useRef("");
   const spokenBufferRef = useRef("");
-  const streamingRef = useRef(false);
   const canInterruptRef = useRef(false);
+  const interruptedRef = useRef(false);
+  const keyPressedRef = useRef(false);
   const onAssistantClauseRef = useRef(options?.onAssistantClause);
   onAssistantClauseRef.current = options?.onAssistantClause;
-
-  const updateStreaming = useCallback((value: boolean) => {
-    streamingRef.current = value;
-    setStreaming(value);
-  }, []);
+  const onReplyCutOffRef = useRef(options?.onReplyCutOff);
+  onReplyCutOffRef.current = options?.onReplyCutOff;
 
   const updateCanInterrupt = useCallback((value: boolean) => {
     canInterruptRef.current = value;
@@ -269,15 +304,23 @@ export function useRelaySimulator(
     [],
   );
 
+  const stopReply = useCallback(
+    (change: Partial<SimulatorMessage>) => {
+      assistantTextRef.current = "";
+      spokenBufferRef.current = "";
+      keyPressedRef.current = false;
+      updateCanInterrupt(false);
+      setMessages((prev) => updateReply(prev, change));
+    },
+    [updateCanInterrupt],
+  );
+
   const disconnect = useCallback(() => {
-    socketRef.current?.close();
+    socketRef.current?.close(1000, "caller hung up");
     socketRef.current = null;
-    assistantTextRef.current = "";
-    spokenBufferRef.current = "";
     setConnected(false);
-    updateStreaming(false);
-    updateCanInterrupt(false);
-  }, [updateCanInterrupt, updateStreaming]);
+    stopReply(INTERRUPTED);
+  }, [stopReply]);
 
   useEffect(() => () => disconnect(), [disconnect]);
 
@@ -288,8 +331,8 @@ export function useRelaySimulator(
       setMessages([]);
       setFrames([]);
       setHandoffData(null);
-      assistantTextRef.current = "";
-      spokenBufferRef.current = "";
+      interruptedRef.current = false;
+      let started = false;
 
       const sid = `CA_SIM_${Math.random().toString(16).slice(2, 10).toUpperCase()}`;
       const sessionId = `SES_${Math.random().toString(16).slice(2, 10).toUpperCase()}`;
@@ -319,16 +362,14 @@ export function useRelaySimulator(
           };
           ws.send(JSON.stringify(langPayload));
           pushFrame("outbound", "config-updated", langPayload);
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `cfg_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+          setMessages((prev) =>
+            appendMessage(prev, {
               role: "system",
+              title: "Language Change",
               text: `Relay config-updated sent (language → ${config.initialLanguage}).`,
-            },
-          ]);
+            }),
+          );
         }
-        onCallStarted?.(sid);
       };
 
       ws.onmessage = (event) => {
@@ -342,12 +383,27 @@ export function useRelaySimulator(
         }
         const type = String(payload.type ?? "unknown");
         pushFrame("inbound", type, payload);
+        if (!started) {
+          started = true;
+          onCallStarted?.(sid);
+        }
 
         if (type === "text") {
           const token = String(payload.token ?? "");
           const last = Boolean(payload.last);
-          updateStreaming(!last);
+          // A streamed reply ends with an empty last:true frame. A PIN answer is one last:true frame
+          // with text, and it replaces a reply that the keys cut off. An empty last:true frame that
+          // directly follows a key press means that the key cut the reply off.
+          const wholeAnswer = last && token !== "";
+          const cutOffByKey = last && token === "" && keyPressedRef.current;
+          if (interruptedRef.current && !wholeAnswer) return;
+          interruptedRef.current = false;
+          if ((wholeAnswer || cutOffByKey) && assistantTextRef.current) {
+            stopReply(INTERRUPTED);
+            onReplyCutOffRef.current?.();
+          }
           if (token) {
+            keyPressedRef.current = false;
             assistantTextRef.current += token;
             spokenBufferRef.current += token;
             while (true) {
@@ -358,53 +414,36 @@ export function useRelaySimulator(
               if (clause) onAssistantClauseRef.current?.(clause);
             }
             const textSnapshot = assistantTextRef.current;
-            updateCanInterrupt(!last);
-            setMessages((prev) => {
-              const tail = prev[prev.length - 1];
-              if (tail && tail.role === "assistant" && tail.streaming) {
-                return [...prev.slice(0, -1), { ...tail, text: textSnapshot, streaming: !last }];
-              }
-              return [
-                ...prev,
-                {
-                  id: `msg_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
-                  role: "assistant",
-                  text: textSnapshot,
-                  streaming: !last,
-                },
-              ];
-            });
-          } else if (last) {
-            updateCanInterrupt(false);
-            setMessages((prev) => {
-              const tail = prev[prev.length - 1];
-              if (tail && tail.role === "assistant" && tail.streaming) {
-                return [...prev.slice(0, -1), { ...tail, streaming: false }];
-              }
-              return prev;
-            });
+            updateCanInterrupt(true);
+            setMessages((prev) =>
+              prev.some((message) => message.streaming)
+                ? updateReply(prev, { text: textSnapshot })
+                : appendMessage(prev, {
+                    role: "assistant",
+                    title: "Aegis Agent",
+                    text: textSnapshot,
+                    streaming: true,
+                  }),
+            );
           }
           if (last) {
             const remainder = spokenBufferRef.current.trim();
             if (remainder) {
               onAssistantClauseRef.current?.(remainder);
             }
-            spokenBufferRef.current = "";
-            assistantTextRef.current = "";
-            updateCanInterrupt(false);
+            stopReply({ streaming: false });
           }
         } else if (type === "language") {
           const langCode = String(
             payload.ttsLanguage ?? payload.transcriptionLanguage ?? payload.language ?? "",
           );
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `lang_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+          setMessages((prev) =>
+            appendMessage(prev, {
               role: "system",
+              title: "Language Change",
               text: `Active relay language switched to ${langCode}.`,
-            },
-          ]);
+            }),
+          );
         } else if (type === "end") {
           const remainder = spokenBufferRef.current.trim();
           if (remainder) {
@@ -412,19 +451,16 @@ export function useRelaySimulator(
           }
           const rawHandoff = String(payload.handoffData ?? "{}");
           setHandoffData(rawHandoff);
-          spokenBufferRef.current = "";
-          assistantTextRef.current = "";
-          updateStreaming(false);
-          updateCanInterrupt(false);
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `end_${Date.now()}`,
+          stopReply({ streaming: false });
+          setMessages((prev) =>
+            appendMessage(prev, {
               role: "system",
+              title: "Handoff Event",
               text: "Warm handoff session ended and transferred with structured handoffData.",
               handoffData: rawHandoff,
-            },
-          ]);
+            }),
+          );
+          ws.close(1000, "session ended");
         }
       };
 
@@ -436,40 +472,25 @@ export function useRelaySimulator(
       ws.onclose = () => {
         if (socketRef.current !== ws) return;
         setConnected(false);
-        updateStreaming(false);
-        updateCanInterrupt(false);
+        stopReply(INTERRUPTED);
       };
     },
-    [disconnect, onCallStarted, pushFrame, updateCanInterrupt, updateStreaming],
+    [disconnect, onCallStarted, pushFrame, stopReply, updateCanInterrupt],
   );
 
   const sendPrompt = useCallback(
     (text: string, lang = "en-US") => {
       const trimmed = text.trim();
       if (!trimmed || !socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
-      const wasStreaming = streamingRef.current;
-      assistantTextRef.current = "";
-      spokenBufferRef.current = "";
-      updateCanInterrupt(false);
+      interruptedRef.current = false;
+      stopReply(INTERRUPTED);
       const payload = { type: "prompt", voicePrompt: trimmed, lang, last: true };
       socketRef.current.send(JSON.stringify(payload));
-      pushFrame("outbound", "prompt", payload);
-      updateStreaming(true);
-      setMessages((prev) => {
-        const next = [...prev];
-        const tail = next[next.length - 1];
-        if (wasStreaming && tail && tail.role === "assistant" && tail.streaming) {
-          next[next.length - 1] = { ...tail, streaming: false, interrupted: true };
-        }
-        next.push({
-          id: `u_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
-          role: "user",
-          text: trimmed,
-        });
-        return next;
-      });
+      const shownText = maskSensitiveText(trimmed);
+      pushFrame("outbound", "prompt", { ...payload, voicePrompt: shownText });
+      setMessages((prev) => appendMessage(prev, { role: "user", title: "Caller", text: shownText }));
     },
-    [pushFrame, updateCanInterrupt, updateStreaming],
+    [pushFrame, stopReply],
   );
 
   const sendConfigUpdate = useCallback(
@@ -482,14 +503,13 @@ export function useRelaySimulator(
       if (update.transcriptionProvider) parts.push(`STT → ${update.transcriptionProvider}`);
       if (update.ttsProvider) parts.push(`TTS → ${update.ttsProvider}`);
       if (update.language) parts.push(`language → ${update.language}`);
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `cfg_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+      setMessages((prev) =>
+        appendMessage(prev, {
           role: "system",
+          title: update.language ? "Language Change" : "Provider Failover",
           text: `Relay config-updated sent (${parts.join(", ")}).`,
-        },
-      ]);
+        }),
+      );
     },
     [pushFrame],
   );
@@ -497,29 +517,16 @@ export function useRelaySimulator(
   const sendDtmf = useCallback(
     (digit: string) => {
       if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
-      const wasStreaming = streamingRef.current;
-      assistantTextRef.current = "";
-      spokenBufferRef.current = "";
-      updateStreaming(false);
-      updateCanInterrupt(false);
       const payload = { type: "dtmf", digit };
       socketRef.current.send(JSON.stringify(payload));
-      pushFrame("outbound", "dtmf", payload);
-      setMessages((prev) => {
-        const next = [...prev];
-        const tail = next[next.length - 1];
-        if (wasStreaming && tail && tail.role === "assistant" && tail.streaming) {
-          next[next.length - 1] = { ...tail, streaming: false, interrupted: true };
-        }
-        next.push({
-          id: `d_${Date.now()}_${digit}_${Math.random().toString(16).slice(2, 6)}`,
-          role: "user",
-          text: `[DTMF ${digit}]`,
-        });
-        return next;
-      });
+      keyPressedRef.current = true;
+      const shownDigit = /\d/.test(digit) ? "•" : digit;
+      pushFrame("outbound", "dtmf", { ...payload, digit: shownDigit });
+      setMessages((prev) =>
+        appendMessage(prev, { role: "user", title: "Caller", text: `[DTMF ${shownDigit}]` }),
+      );
     },
-    [pushFrame, updateCanInterrupt, updateStreaming],
+    [pushFrame],
   );
 
   const sendInterrupt = useCallback(
@@ -542,32 +549,26 @@ export function useRelaySimulator(
       };
       socketRef.current.send(JSON.stringify(payload));
       pushFrame("outbound", "interrupt", payload);
-      updateStreaming(false);
-      updateCanInterrupt(false);
-      assistantTextRef.current = "";
-      spokenBufferRef.current = "";
+      interruptedRef.current = true;
+      stopReply(INTERRUPTED);
       setMessages((prev) => {
-        const tail = prev[prev.length - 1];
-        if (tail && tail.role === "assistant") {
-          return [
-            ...prev.slice(0, -1),
-            {
-              ...tail,
-              text: utteranceOverride !== undefined ? heard : heard || tail.text,
-              streaming: false,
-              interrupted: true,
-            },
-          ];
-        }
-        return prev;
+        const replyIndex = prev.map((message) => message.role).lastIndexOf("assistant");
+        return prev.map((message, index) =>
+          index === replyIndex
+            ? {
+                ...message,
+                ...INTERRUPTED,
+                text: utteranceOverride !== undefined ? heard : heard || message.text,
+              }
+            : message,
+        );
       });
     },
-    [pushFrame, updateCanInterrupt, updateStreaming],
+    [pushFrame, stopReply],
   );
 
   return {
     connected,
-    streaming,
     canInterrupt,
     callSid,
     messages,

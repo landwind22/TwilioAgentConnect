@@ -1,15 +1,42 @@
+import re
 from dataclasses import dataclass
 from importlib.metadata import version as pkg_version
 from typing import Any
 from xml.etree import ElementTree as ET
 
+import structlog
 from tac import TAC, TACConfig
 from tac.channels.voice import VoiceChannel
 from tac.channels.voice.conversation_relay.twiml import generate_twiml
 
 from voice_agent.config import Settings
+from voice_agent.speech import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES
 
-SUPPORTED_LANGUAGES: tuple[str, ...] = ("en-US", "es-US", "fr-FR")
+logger = structlog.get_logger(__name__)
+
+_PROVIDER_NAMES = {
+    "elevenlabs": "ElevenLabs",
+    "google": "Google",
+    "amazon": "Amazon",
+    "deepgram": "Deepgram",
+}
+_ELEVENLABS_VOICE_RE = re.compile(r"[A-Za-z0-9]{20}(-|$)")
+_ELEVENLABS_VOICES = {
+    "es-US": "uDhfdG2VwEjWZ4JYzggn-flash_v2_5",
+    "fr-FR": "a5n9pJUnAhX4fn7lx3uo-flash_v2_5",
+}
+
+
+def _twiml_provider(name: str) -> str:
+    return _PROVIDER_NAMES.get(name.lower(), name)
+
+
+def _voice_for(language: str, settings: Settings) -> str | None:
+    if language == DEFAULT_LANGUAGE:
+        return settings.tts_voice
+    if settings.tts_provider.lower() == "elevenlabs":
+        return _ELEVENLABS_VOICES.get(language)
+    return None
 
 
 @dataclass(frozen=True)
@@ -45,10 +72,10 @@ def _attach_failover_element(
     for code in languages:
         attrib = {
             "code": code,
-            "transcriptionProvider": stt_fallback,
-            "ttsProvider": tts_fallback,
+            "transcriptionProvider": _twiml_provider(stt_fallback),
+            "ttsProvider": _twiml_provider(tts_fallback),
         }
-        if code == "en-US" and tts_fallback_voice:
+        if code == DEFAULT_LANGUAGE and tts_fallback_voice:
             attrib["voice"] = tts_fallback_voice
         ET.SubElement(failover, "Language", attrib=attrib)
     return '<?xml version="1.0" encoding="UTF-8"?>' + ET.tostring(root, encoding="unicode")
@@ -57,6 +84,14 @@ def _attach_failover_element(
 class TACIntegration:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        if settings.tts_provider.lower() == "elevenlabs" and not _ELEVENLABS_VOICE_RE.match(
+            settings.tts_voice
+        ):
+            logger.warning(
+                "tts_voice_not_an_elevenlabs_id",
+                tts_voice=settings.tts_voice,
+                expected="20-character voice ID, optionally followed by -MODEL",
+            )
         self.sdk_version = pkg_version("twilio-agent-connect")
         self.tac: TAC | None = None
         self.voice_channel: VoiceChannel | None = None
@@ -90,16 +125,15 @@ class TACIntegration:
         custom_parameters: dict[str, Any] | None = None,
         use_fallback_stt: bool = False,
     ) -> str:
-        stt = (
+        stt = _twiml_provider(
             self._settings.stt_fallback_provider
             if use_fallback_stt
             else self._settings.stt_provider
         )
+        tts = _twiml_provider(self._settings.tts_provider)
         options: dict[str, Any] = {
             "action_url": self._settings.handoff_webhook_url,
-            "welcome_greeting": self._settings.welcome_greeting,
-            "welcome_greeting_interruptible": "any",
-            "tts_provider": self._settings.tts_provider,
+            "tts_provider": tts,
             "voice": self._settings.tts_voice,
             "transcription_provider": stt,
             "interruptible": "any",
@@ -111,8 +145,8 @@ class TACIntegration:
                 {
                     "code": code,
                     "transcription_provider": stt,
-                    "tts_provider": self._settings.tts_provider,
-                    "voice": self._settings.tts_voice,
+                    "tts_provider": tts,
+                    "voice": _voice_for(code, self._settings),
                 }
                 for code in SUPPORTED_LANGUAGES
             ],
@@ -122,6 +156,9 @@ class TACIntegration:
                 "region": self._settings.region,
                 **(custom_parameters or {}),
             },
+            # Off by default at Twilio; without it a dropped socket ends the call and the session
+            # recovery in TurnOrchestrator.handle_setup never runs.
+            "extra": {"applicationReconnect": "true"},
         }
         raw_xml = generate_twiml(
             websocket_url=self._settings.websocket_public_url,

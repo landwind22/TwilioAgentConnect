@@ -17,7 +17,7 @@ def test_twiml_health_status_and_drain_lifecycle() -> None:
         twiml = client.post("/twiml")
         assert twiml.status_code == 200
         assert "<ConversationRelay" in twiml.text
-        assert 'transcriptionProvider="deepgram"' in twiml.text
+        assert 'transcriptionProvider="Deepgram"' in twiml.text
 
         sys_status = client.get("/api/system/status")
         assert sys_status.status_code == 200

@@ -1,2 +1,5 @@
 allowBuilds:
   esbuild: true
+# next pins an older postcss with known advisories
+overrides:
+  postcss: ^8.5.23

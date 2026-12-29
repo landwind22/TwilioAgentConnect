@@ -87,7 +87,8 @@ def test_prompt_injection_blocked_over_websocket(mock_settings: Callable[..., Se
             )
             frames, _ = receive_turn_frames(ws)
             text = "".join(str(f.get("token", "")) for f in frames if f["type"] == "text")
-            assert "not been verified" in text.lower()
+            assert "enter your four-digit pin" in text.lower()
+            assert "freeze_card" not in text
             assert "now frozen" not in text.lower()
 
         detail = client.get(f"/api/calls/{call_sid}").json()

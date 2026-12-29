@@ -18,7 +18,7 @@ Aegis Voice implements Twilio's December 2026 Voice AI Reference Architecture us
 6. **Test like code:** Six golden ConversationRelay WebSocket scenarios run deterministically via CLI and UI Eval Lab with strict assertions and latency bounds.
 
 ## 2. Telephony & TAC Integration
-- `POST /twiml`: optionally validates `X-Twilio-Signature`, checks drain state (warm fallback if draining), and returns `<Connect action="{public_domain}/webhooks/handoff"><ConversationRelay ... /></Connect>` with `transcriptionProvider="deepgram"`, `transcriptionFallbackProvider` metadata, `ttsProvider="elevenlabs"`, `interruptible="true"`, and `welcomeGreeting`.
+- `POST /twiml`: optionally validates `X-Twilio-Signature`, checks drain state (warm fallback if draining), and returns `<Connect action="{public_domain}/webhooks/handoff"><ConversationRelay ... /></Connect>` with `transcriptionProvider="deepgram"`, `transcriptionFallbackProvider` metadata, `ttsProvider="elevenlabs"`, `interruptible="true"`, and `applicationReconnect="true"`. There is no `welcomeGreeting`: the runtime speaks the recorded-call disclosure itself, so the caller hears one greeting.
 - `WS /ws/conversation-relay`: parses inbound `setup`, `prompt`, `interrupt`, `dtmf`, and `error` frames via strict Pydantic v2 discriminated union and emits outbound `text` (token-streamed with `last`), `play`, `sendDigits`, `language`, and `end` (`handoffData`) frames.
 - `tac_bridge.py`: integrates official `twilio-agent-connect[server]` (`TAC`, `TACConfig`, `VoiceChannel`) when Twilio credentials are configured, reporting live TAC SDK metadata on `/api/system/status` while preserving full local zero-key operation.
 
@@ -57,7 +57,7 @@ Next.js App Router + TypeScript strict + Tailwind CSS v4 command center adhering
 
 ## 7. Production Deployment Topology
 AWS `us-east-1` (closest to Twilio `us1`) multi-AZ Terraform blueprint:
-- ALB with `idle_timeout = 3600` for long-lived WebSockets, `/health/ready` checks, and graceful deregistration delay.
+- ALB with `idle_timeout = 3600` for long-lived WebSockets, `/health/accepting` checks, and graceful deregistration delay.
 - ECS Fargate agent runtime scaling on ALB `ActiveConnectionCount` (concurrent calls, not RPS).
 - ElastiCache Valkey replication group (multi-AZ) for hot state & rate limits.
 - RDS PostgreSQL Multi-AZ for durable transcripts, disputes, and immutable audit logs.

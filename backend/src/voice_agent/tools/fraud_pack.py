@@ -3,6 +3,7 @@ from typing import Any
 
 import structlog
 
+from voice_agent import speech
 from voice_agent.guardrails.fsm import RiskTier
 from voice_agent.memory.conversation_memory import ConversationMemoryClient
 from voice_agent.stores.durable import DurableStore
@@ -32,19 +33,19 @@ def build_fraud_domain_pack(
         customer_id = str(ctx.get("customer_id") or "")
         txs = await durable.list_transactions(customer_id)
         flagged = [tx for tx in txs if tx.get("status") == "FLAGGED"]
+        language = ctx.get("language")
         if not flagged:
-            spoken = (
-                "I reviewed your recent account activity and did not find any flagged transactions."
-            )
+            spoken = speech.NO_FLAGGED_CHARGES.text(language)
         else:
             details = ", ".join(
-                f"${float(tx['amount_usd']):,.2f} at {tx['merchant']} in {tx['location']}"
+                speech.FLAGGED_CHARGE.bind(
+                    amount=f"{float(tx['amount_usd']):,.2f}",
+                    merchant=tx["merchant"],
+                    location=tx["location"],
+                ).text(language)
                 for tx in flagged[:2]
             )
-            spoken = (
-                f"I found {len(flagged)} flagged charge(s): {details}. "
-                "Would you like me to freeze your card and open a dispute?"
-            )
+            spoken = speech.FLAGGED_CHARGES.bind(count=len(flagged), details=details).text(language)
         return {"transactions": txs, "flagged_count": len(flagged), "spoken_response": spoken}
 
     async def _log_observation(
@@ -67,7 +68,7 @@ def build_fraud_domain_pack(
             )
             return True
         except Exception as exc:
-            logger.warning("memory_observation_failed", error=str(exc), tags=tags)
+            logger.warning("memory_observation_failed", error_type=type(exc).__name__, tags=tags)
             return False
 
     async def freeze_card(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -78,7 +79,7 @@ def build_fraud_domain_pack(
         if updated is None:
             return {
                 "mutated": False,
-                "spoken_response": "I could not locate an active card on this profile. Let me bring in a specialist.",
+                "spoken_response": speech.NO_ACTIVE_CARD.text(ctx.get("language")),
                 "requires_handoff": True,
             }
         already_frozen = bool(updated.get("already_frozen", False))
@@ -95,10 +96,7 @@ def build_fraud_domain_pack(
             "already_frozen": already_frozen,
             "mutated": not already_frozen,
             "observation_logged": observation_logged,
-            "spoken_response": (
-                f"Done. Your card ending in {last4} is now frozen so no new charges can go through. "
-                "Would you like me to open a dispute or order an expedited replacement card?"
-            ),
+            "spoken_response": speech.CARD_FROZEN.bind(last4=last4).text(ctx.get("language")),
         }
 
     async def open_fraud_dispute(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -121,19 +119,16 @@ def build_fraud_domain_pack(
             customer_id=customer_id,
             tags=["dispute_opened"],
         )
-        summary_note = (
-            "we have logged this in your case summary."
-            if observation_logged
-            else "your dispute is saved and our case timeline sync will retry shortly."
+        confirmation = (
+            speech.DISPUTE_OPENED if observation_logged else speech.DISPUTE_OPENED_SYNC_PENDING
         )
         return {
             "dispute": dispute,
             "mutated": not bool(dispute.get("idempotent_replay", False)),
             "observation_logged": observation_logged,
-            "spoken_response": (
-                f"I have opened fraud dispute {dispute['dispute_id']} for ${amount:,.2f} at {merchant}. "
-                f"A provisional credit review starts immediately, and {summary_note}"
-            ),
+            "spoken_response": confirmation.bind(
+                dispute_id=dispute["dispute_id"], amount=f"{amount:,.2f}", merchant=merchant
+            ).text(ctx.get("language")),
         }
 
     async def request_replacement_card(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -144,10 +139,7 @@ def build_fraud_domain_pack(
             "queued": False,
             "mutated": False,
             "requires_handoff": True,
-            "spoken_response": (
-                "Automated replacement card fulfillment is unavailable right now. "
-                "I will transfer you to a fraud specialist to complete the replacement request."
-            ),
+            "spoken_response": speech.REPLACEMENT_UNAVAILABLE.text(ctx.get("language")),
         }
 
     async def send_segregated_payment_link(
@@ -160,18 +152,13 @@ def build_fraud_domain_pack(
             "sms_sent": False,
             "mutated": False,
             "requires_handoff": True,
-            "spoken_response": (
-                "For your security, I never accept full card numbers or security codes over voice. "
-                "SMS link delivery is unavailable right now, so I will transfer you to a specialist."
-            ),
+            "spoken_response": speech.PAYMENT_LINK_UNAVAILABLE.text(ctx.get("language")),
         }
 
     async def escalate_to_specialist(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         return {
             "requires_handoff": True,
-            "spoken_response": (
-                "Connecting you right away to a fraud specialist who will already have your verified case context."
-            ),
+            "spoken_response": speech.ESCALATING.text(ctx.get("language")),
         }
 
     specs = [
@@ -180,11 +167,8 @@ def build_fraud_domain_pack(
             description="Retrieve recent posted and flagged transactions for the verified caller.",
             risk_tier=RiskTier.READ_SENSITIVE,
             timeout_ms=default_timeout_ms,
-            filler_phrase="I am pulling up your recent card activity now—just a moment.",
-            spoken_fallback=(
-                "Our transaction service is taking longer than expected. "
-                "I will keep your line open and can freeze your card or bring in a specialist right away."
-            ),
+            filler_phrase=speech.FILLER_TRANSACTIONS,
+            spoken_fallback=speech.FALLBACK_TRANSACTIONS,
             handler=get_recent_transactions,
             input_schema={
                 "type": "object",
@@ -198,13 +182,10 @@ def build_fraud_domain_pack(
             description="Immediately freeze the caller's active card.",
             risk_tier=RiskTier.WRITE_REVERSIBLE,
             timeout_ms=min(default_timeout_ms, 1500),
-            filler_phrase="I am locking your card now to block any further charges.",
-            spoken_fallback=(
-                "The card lock service timed out. Let me transfer you straight to a fraud specialist "
-                "to complete the freeze immediately."
-            ),
+            filler_phrase=speech.FILLER_FREEZE,
+            spoken_fallback=speech.FALLBACK_FREEZE,
             handler=freeze_card,
-            handoff_on_timeout=True,
+            handoff_on_failure=True,
             input_schema={
                 "type": "object",
                 "properties": {
@@ -217,11 +198,8 @@ def build_fraud_domain_pack(
             description="Open a fraud dispute for an unauthorized charge (<= $2,500 automated limit).",
             risk_tier=RiskTier.WRITE_HIGH_IMPACT,
             timeout_ms=default_timeout_ms,
-            filler_phrase="I am opening a formal fraud claim for that charge now.",
-            spoken_fallback=(
-                "The dispute system did not respond in time. I have noted your claim and can connect "
-                "you with a specialist to finish filing without starting over."
-            ),
+            filler_phrase=speech.FILLER_DISPUTE,
+            spoken_fallback=speech.FALLBACK_DISPUTE,
             handler=open_fraud_dispute,
             input_schema={
                 "type": "object",
@@ -238,11 +216,10 @@ def build_fraud_domain_pack(
             description="Queue an expedited replacement card to the verified address on file.",
             risk_tier=RiskTier.WRITE_REVERSIBLE,
             timeout_ms=min(default_timeout_ms, 1600),
-            filler_phrase="I am checking expedited replacement card delivery options for you.",
-            spoken_fallback=(
-                "Replacement ordering is temporarily slow. Let me have a specialist finalize shipment for you."
-            ),
+            filler_phrase=speech.FILLER_REPLACEMENT,
+            spoken_fallback=speech.FALLBACK_REPLACEMENT,
             handler=request_replacement_card,
+            handoff_on_failure=True,
             input_schema={
                 "type": "object",
                 "properties": {
@@ -255,11 +232,8 @@ def build_fraud_domain_pack(
             description="Send an encrypted SMS link outside the voice channel for PCI-sensitive entry.",
             risk_tier=RiskTier.WRITE_REVERSIBLE,
             timeout_ms=min(default_timeout_ms, 1500),
-            filler_phrase="I am sending a secure verification link to your phone now.",
-            spoken_fallback=(
-                "I could not send the SMS link right now. Please do not read card numbers aloud; "
-                "I can connect you to a specialist instead."
-            ),
+            filler_phrase=speech.FILLER_PAYMENT_LINK,
+            spoken_fallback=speech.FALLBACK_PAYMENT_LINK,
             handler=send_segregated_payment_link,
             input_schema={
                 "type": "object",
@@ -273,9 +247,10 @@ def build_fraud_domain_pack(
             description="Initiate a warm conference handoff with structured redacted context.",
             risk_tier=RiskTier.READ_PUBLIC,
             timeout_ms=800,
-            filler_phrase="",
-            spoken_fallback="Transferring you now to a fraud specialist with your case summary.",
+            filler_phrase=speech.SILENT,
+            spoken_fallback=speech.FALLBACK_ESCALATE,
             handler=escalate_to_specialist,
+            handoff_on_failure=True,
         ),
     ]
     return {spec.name: spec for spec in specs}

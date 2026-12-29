@@ -30,6 +30,18 @@ variable "twilio_account_sid" {
   description = "Twilio Account SID injected into ECS runtime containers."
 }
 
+variable "twilio_phone_number" {
+  type        = string
+  default     = ""
+  description = "Twilio number (E.164) that rings the specialist when a handoff is claimed."
+}
+
+variable "twilio_specialist_phone" {
+  type        = string
+  default     = ""
+  description = "Specialist number (E.164) to ring on claim. Leave empty to join conferences manually."
+}
+
 variable "llm_provider" {
   type    = string
   default = "gemini"

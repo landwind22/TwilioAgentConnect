@@ -173,6 +173,7 @@ export interface HandoffPacket {
   executed_actions: string[];
   recent_turns: Array<{ role: string; content: string }>;
   recommended_next_step: string;
+  language?: string;
   created_at: string;
 }
 
@@ -184,7 +185,12 @@ export interface HandoffRecord {
   status: "QUEUED" | "CLAIMED" | "RESOLVED";
   claimed_by: string | null;
   conference_room?: string;
-  dial_status?: string;
+  dial_status?:
+    | "manual_join_required"
+    | "specialist_dial_configured"
+    | "specialist_dialing"
+    | "specialist_dial_failed"
+    | null;
   packet: HandoffPacket;
   created_at: string;
   updated_at: string;

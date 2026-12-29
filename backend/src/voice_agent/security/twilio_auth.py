@@ -24,9 +24,8 @@ def _validate_hmac(url: str, params: dict[str, str], signature: str, auth_token:
         )
 
 
-def _public_url(path: str, query: str, settings: Settings) -> str:
-    base = f"{settings.twilio_public_domain.rstrip('/')}{path}"
-    return f"{base}?{query}" if query else base
+def _with_query(url: str, query: str) -> str:
+    return f"{url}?{query}" if query else url
 
 
 async def verify_twilio_request(request: Request, settings: Settings) -> None:
@@ -35,7 +34,7 @@ async def verify_twilio_request(request: Request, settings: Settings) -> None:
     form_data = await request.form()
     params = {k: str(v) for k, v in form_data.items()}
     _validate_hmac(
-        _public_url(request.url.path, request.url.query, settings),
+        _with_query(f"{settings.twilio_public_domain}{request.url.path}", request.url.query),
         params,
         request.headers.get("X-Twilio-Signature", ""),
         settings.twilio_auth_token,
@@ -46,8 +45,9 @@ def verify_twilio_websocket(websocket: WebSocket, settings: Settings) -> bool:
     if not settings.twilio_validate_signature:
         return True
     try:
+        # Twilio signs the wss:// URL it dials, not the https:// origin of the webhooks.
         _validate_hmac(
-            _public_url(websocket.url.path, websocket.url.query, settings),
+            _with_query(settings.websocket_public_url, websocket.url.query),
             {},
             websocket.headers.get("X-Twilio-Signature", ""),
             settings.twilio_auth_token,

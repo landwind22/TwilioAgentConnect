@@ -15,6 +15,8 @@ class SetupEvent(BaseModel):
     parent_call_sid: str | None = Field(default=None, alias="parentCallSid")
     direction: str = "inbound"
     custom_parameters: dict[str, Any] = Field(default_factory=dict, alias="customParameters")
+    connection_type: str | None = Field(default=None, alias="connectionType")
+    reconnect_attempt: int | None = Field(default=None, alias="reconnectAttempt")
 
 
 class PromptEvent(BaseModel):
@@ -78,6 +80,11 @@ InboundRelayEvent = Annotated[
 ]
 
 _INBOUND_ADAPTER: TypeAdapter[InboundRelayEvent] = TypeAdapter(InboundRelayEvent)
+
+
+INBOUND_EVENT_TYPES = frozenset(
+    {"setup", "prompt", "interrupt", "dtmf", "error", "info", "config-updated"}
+)
 
 
 def parse_inbound_event(payload: dict[str, Any]) -> InboundRelayEvent:

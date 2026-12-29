@@ -26,7 +26,7 @@ const ALLOWED_GET_ROUTES = [
 
 const ALLOWED_POST_ROUTES = [
   /^calls\/[A-Za-z0-9_-]+\/force-handoff$/,
-  /^handoffs\/[A-Za-z0-9_-]+\/(?:claim|resolve)$/,
+  /^handoffs\/[A-Za-z0-9_-]+\/(?:claim|dial|resolve)$/,
   /^evals\/run$/,
   /^admin\/drain$/,
   /^ops\/ws-ticket$/,

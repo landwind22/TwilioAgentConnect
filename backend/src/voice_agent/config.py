@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     stt_provider: str = "deepgram"
     stt_fallback_provider: str = "google"
     tts_provider: str = "elevenlabs"
-    tts_voice: str = "Jessica-flash_v2_5"
+    tts_voice: str = "UgBBYS2sOqTuMpoF3BR0-flash_v2_5"
     tts_fallback_provider: str = "google"
     tts_fallback_voice: str = "en-US-Neural2-F"
     llm_turn_timeout_seconds: float = Field(default=6.0, ge=0.5)
@@ -66,6 +66,8 @@ class Settings(BaseSettings):
     tool_filler_delay_ms: int = Field(default=450, ge=50)
     tool_timeout_ms: int = Field(default=1800, ge=100)
     drain_timeout_seconds: int = Field(default=20, ge=1)
+    demo_drain_resume_seconds: int = Field(default=120, ge=1)
+    call_sweep_interval_seconds: float = Field(default=15.0, gt=0)
 
     @field_validator(
         "app_env",
@@ -125,7 +127,8 @@ class Settings(BaseSettings):
     @classmethod
     def _normalize_public_domain(cls, value: Any) -> Any:
         if isinstance(value, str):
-            return value.strip() or "http://localhost:8000"
+            domain = value.strip().rstrip("/") or "http://localhost:8000"
+            return domain if "://" in domain else f"https://{domain}"
         return value
 
     @field_validator("region", mode="before")
@@ -145,16 +148,15 @@ class Settings(BaseSettings):
 
     @property
     def websocket_public_url(self) -> str:
-        base = self.twilio_public_domain.rstrip("/")
-        if base.startswith("https://"):
-            return "wss://" + base[len("https://") :] + "/ws/conversation-relay"
-        if base.startswith("http://"):
-            return "ws://" + base[len("http://") :] + "/ws/conversation-relay"
-        return f"wss://{base}/ws/conversation-relay"
+        return f"{self.twilio_public_domain.replace('http', 'ws', 1)}/ws/conversation-relay"
 
     @property
     def handoff_webhook_url(self) -> str:
-        return f"{self.twilio_public_domain.rstrip('/')}/webhooks/handoff"
+        return f"{self.twilio_public_domain}/webhooks/handoff"
+
+    @property
+    def specialist_status_webhook_url(self) -> str:
+        return f"{self.twilio_public_domain}/webhooks/specialist-status"
 
 
 class _IsolatedSettings(Settings):
