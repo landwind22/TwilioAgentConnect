@@ -48,6 +48,7 @@ SendMessageCallback = Callable[[OutboundRelayMessage], Awaitable[None]]
 
 RECONNECT_WINDOW_SECONDS = 120
 HANDOFF_QUEUE_BUDGET_SECONDS = 2.0
+TRANSFER_LOOKUP_BUDGET_SECONDS = 0.5
 
 _ESCALATION_KEYWORDS = (
     "human",
@@ -223,7 +224,7 @@ class TurnOrchestrator:
         self._owns_session = False
         self.active_turn_id = 0
         self._active_task: asyncio.Task[None] | None = None
-        self._writes: set[asyncio.Task[Any]] = set()
+        self._writes: dict[asyncio.Task[Any], int] = {}
         self._unsaved_frames: list[WireFrame] = []
         self._send_lock = asyncio.Lock()
         self._persist_lock = asyncio.Lock()
@@ -268,8 +269,8 @@ class TurnOrchestrator:
 
     async def _shield_from_barge_in[T](self, write: Coroutine[Any, Any, T]) -> T:
         task = asyncio.create_task(write)
-        self._writes.add(task)
-        task.add_done_callback(self._writes.discard)
+        self._writes[task] = self.active_turn_id
+        task.add_done_callback(self._writes.pop)
         return await asyncio.shield(task)
 
     def _is_current(self, turn_id: int) -> bool:
@@ -291,7 +292,7 @@ class TurnOrchestrator:
             await self._save_frames()
         return True
 
-    async def _save_session(self, ttl_seconds: int, *, take_over: bool = False) -> bool:
+    async def _save_session(self, ttl_seconds: int) -> bool:
         return await self._hot_state.save_session(
             self.call_sid,
             {
@@ -306,15 +307,27 @@ class TurnOrchestrator:
                 "active_language": self._active_language,
             },
             ttl_seconds=ttl_seconds,
-            take_over=take_over,
+            take_over=False,
         )
+
+    async def _claim_session(self) -> dict[str, Any] | None:
+        held = await self._hot_state.get_session(self.call_sid)
+        await self._hot_state.save_session(
+            self.call_sid,
+            {**(held or {"status": "SETUP"}), "owner": self._connection_id},
+            ttl_seconds=self._settings.session_ttl_seconds,
+        )
+        self._owns_session = True
+        return held
 
     async def _is_superseded(self) -> bool:
         """Twilio may reconnect a call before this connection notices that its own socket is dead."""
         if not self._owns_session:
             return False
         try:
-            held = await self._hot_state.get_session(self.call_sid)
+            held = await asyncio.wait_for(
+                self._hot_state.get_session(self.call_sid), timeout=TRANSFER_LOOKUP_BUDGET_SECONDS
+            )
         except Exception as exc:
             logger.error(
                 "session_store_unavailable", call_sid=self.call_sid, error_type=type(exc).__name__
@@ -329,12 +342,8 @@ class TurnOrchestrator:
             if not ended:
                 if self._is_terminal_or_handoff():
                     return
-                saved = await self._save_session(
-                    self._settings.session_ttl_seconds, take_over=not self._owns_session
-                )
-                if not saved:
+                if not await self._save_session(self._settings.session_ttl_seconds):
                     return
-                self._owns_session = True
             avg_ttft = (
                 round(sum(self._ttft_samples) / len(self._ttft_samples), 2)
                 if self._ttft_samples
@@ -373,12 +382,12 @@ class TurnOrchestrator:
         setup_wire["from"] = self.caller_masked
         await self._record_frame("inbound", "setup", setup_wire)
 
+        existing_session = await self._claim_session()
         waiting = await self._handoff.open_packet(self.call_sid)
         if waiting is not None:
             await self._resume_handoff(waiting)
             return
 
-        existing_session = await self._hot_state.get_session(event.call_sid)
         if (
             existing_session is not None
             and existing_session.get("status") == "LIVE"
@@ -511,7 +520,6 @@ class TurnOrchestrator:
         self._active_language = packet.language
         self._pending_handoff_packet = packet
         self._handoff_queued = True
-        self._owns_session = await self._save_session(RECONNECT_WINDOW_SECONDS, take_over=True)
         await self.trigger_warm_handoff(packet.reason_code)
 
     def _build_opening_greeting(self) -> str:
@@ -526,7 +534,7 @@ class TurnOrchestrator:
 
     async def cancel_active_turn(self) -> None:
         current = asyncio.current_task()
-        if current in self._writes:
+        if current is not None and self._writes.get(current) == self.active_turn_id:
             return
         task = self._active_task
         self._active_task = None
@@ -767,16 +775,21 @@ class TurnOrchestrator:
     async def _finish_turn(self, turn: _Turn, safe_prompt: str, latency: dict[str, Any]) -> None:
         self._history.append({"role": "assistant", "content": turn.reply})
         self._persisted_assistant_turns.add(turn.turn_id)
-        await self._save_frames()
-        await self._durable.append_turn(
-            self.call_sid,
-            turn.turn_id,
-            "assistant",
-            turn.reply,
-            latency=latency,
-            tool_events=turn.tool_events,
-        )
-        await self._persist_call_state()
+        try:
+            await self._save_frames()
+            await self._durable.append_turn(
+                self.call_sid,
+                turn.turn_id,
+                "assistant",
+                turn.reply,
+                latency=latency,
+                tool_events=turn.tool_events,
+            )
+            await self._persist_call_state()
+        except Exception:
+            if turn.handoff_reason:
+                await self.trigger_warm_handoff(turn.handoff_reason, urgency="HIGH")
+            raise
         await self._ops.publish(
             "turn_completed",
             {
@@ -905,7 +918,7 @@ class TurnOrchestrator:
         return await (self._shield_from_barge_in(run) if spec.mutates else run)
 
     async def _settle_writes(self) -> None:
-        pending = self._writes - {asyncio.current_task()}
+        pending = self._writes.keys() - {asyncio.current_task()}
         if pending:
             await asyncio.wait(pending, timeout=self._settings.tool_timeout_ms / 1000 + 1)
 
@@ -970,6 +983,9 @@ class TurnOrchestrator:
             f"Tool {outcome.tool_name}: {outcome.policy_code} ({outcome.duration_ms} ms).",
             metadata=tool_event,
         )
+        reason = _handoff_reason_for(outcome, self.guardrails.state)
+        if reason and spec.mutates and not self._is_current(turn.turn_id):
+            await self.trigger_warm_handoff(reason, urgency="HIGH")
         return outcome
 
     async def handle_info(self, event: InfoEvent) -> None:
@@ -1100,7 +1116,9 @@ class TurnOrchestrator:
 
     async def trigger_warm_handoff(self, reason_code: str, urgency: str = "HIGH") -> bool:
         if self._handoff_in_progress and self._handoff_done is not None:
-            await self._handoff_done.wait()
+            transfer_waits_for_this_write = asyncio.current_task() in self._writes
+            if not transfer_waits_for_this_write:
+                await self._handoff_done.wait()
             return self._handoff_sent
         if self._handoff_sent or self._closed or not self.call_sid:
             return self._handoff_sent
@@ -1113,6 +1131,9 @@ class TurnOrchestrator:
             await self._settle_writes()
             self.guardrails.request_handoff(reason_code, "")
 
+            if self._pending_handoff_packet is None:
+                self._pending_handoff_packet = await self._find_open_packet()
+                self._handoff_queued = self._pending_handoff_packet is not None
             if self._pending_handoff_packet is None:
                 self._pending_handoff_packet = HandoffManager.build_packet(
                     call_sid=self.call_sid,
@@ -1167,6 +1188,18 @@ class TurnOrchestrator:
             if not self._handoff_sent:
                 self._handoff_in_progress = False
             self._handoff_done.set()
+
+    async def _find_open_packet(self) -> HandoffPacket | None:
+        try:
+            return await asyncio.wait_for(
+                self._shield_from_barge_in(self._handoff.open_packet(self.call_sid)),
+                timeout=TRANSFER_LOOKUP_BUDGET_SECONDS,
+            )
+        except Exception as exc:
+            logger.error(
+                "open_handoff_lookup_failed", call_sid=self.call_sid, error_type=type(exc).__name__
+            )
+            return None
 
     async def close(self, *, terminal: bool = True) -> None:
         if self._handoff_in_progress and self._handoff_done is not None:

@@ -486,6 +486,10 @@ class DurableStore(Protocol):
         self, handoff_id: str, dial_status: str
     ) -> dict[str, Any] | None: ...
 
+    async def reserve_handoff_dial(
+        self, handoff_id: str, dialing: str
+    ) -> dict[str, Any] | None: ...
+
     async def get_open_handoff(self, call_sid: str) -> dict[str, Any] | None: ...
 
     async def list_handoffs(self) -> list[dict[str, Any]]: ...
@@ -599,6 +603,7 @@ class SQLiteDurableStore:
                 last_ttft_ms = COALESCE(excluded.last_ttft_ms, calls.last_ttft_ms),
                 updated_at = excluded.updated_at,
                 ended_at = excluded.ended_at
+            WHERE calls.status <> 'HANDOFF' OR excluded.status = 'HANDOFF'
             """,
             (
                 call["call_sid"],
@@ -1034,6 +1039,21 @@ class SQLiteDurableStore:
         ).fetchone()
         return _map_handoff(row) if row is not None else None
 
+    async def reserve_handoff_dial(self, handoff_id: str, dialing: str) -> dict[str, Any] | None:
+        conn = await self._get_conn()
+        cursor = await conn.execute(
+            "UPDATE handoffs SET dial_status = ?, updated_at = ? "
+            "WHERE handoff_id = ? AND status = 'CLAIMED' AND dial_status IS NOT ?",
+            (dialing, _utcnow_iso(), handoff_id, dialing),
+        )
+        await conn.commit()
+        if cursor.rowcount == 0:
+            return None
+        row = await (
+            await conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (handoff_id,))
+        ).fetchone()
+        return _map_handoff(row) if row is not None else None
+
     async def get_open_handoff(self, call_sid: str) -> dict[str, Any] | None:
         conn = await self._get_conn()
         row = await (
@@ -1127,7 +1147,11 @@ class PostgresDurableStore:
                 timeout=_POSTGRES_SCHEMA_TIMEOUT_SECONDS,
             )
             await conn.execute(_POSTGRES_SCHEMA, timeout=_POSTGRES_SCHEMA_TIMEOUT_SECONDS)
-            await conn.execute("ALTER TABLE handoffs ADD COLUMN IF NOT EXISTS dial_status TEXT")
+            if not await conn.fetchval(
+                "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+                "AND table_name = 'handoffs' AND column_name = 'dial_status'"
+            ):
+                await conn.execute("ALTER TABLE handoffs ADD COLUMN dial_status TEXT")
             if not seed_demo:
                 return
             for cust in SEED_CUSTOMERS:
@@ -1198,6 +1222,7 @@ class PostgresDurableStore:
                     last_ttft_ms = COALESCE(EXCLUDED.last_ttft_ms, calls.last_ttft_ms),
                     updated_at = EXCLUDED.updated_at,
                     ended_at = EXCLUDED.ended_at
+                WHERE calls.status <> 'HANDOFF' OR EXCLUDED.status = 'HANDOFF'
                 """,
                 call["call_sid"],
                 call["session_id"],
@@ -1630,6 +1655,18 @@ class PostgresDurableStore:
                 "UPDATE handoffs SET dial_status = $1, updated_at = $2 "
                 "WHERE handoff_id = $3 RETURNING *",
                 dial_status,
+                _utcnow_iso(),
+                handoff_id,
+            )
+        return _map_handoff(row) if row is not None else None
+
+    async def reserve_handoff_dial(self, handoff_id: str, dialing: str) -> dict[str, Any] | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "UPDATE handoffs SET dial_status = $1, updated_at = $2 WHERE handoff_id = $3 "
+                "AND status = 'CLAIMED' AND dial_status IS DISTINCT FROM $1 RETURNING *",
+                dialing,
                 _utcnow_iso(),
                 handoff_id,
             )

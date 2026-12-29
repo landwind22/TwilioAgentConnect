@@ -395,6 +395,160 @@ def test_dead_socket_closing_late_does_not_undo_what_the_caller_did_since() -> N
     assert _briefing(end)["executed_actions"] == ["freeze_card succeeded"]
 
 
+def test_socket_that_dies_during_setup_cannot_take_the_call_back() -> None:
+    app = _app()
+    with TestClient(app) as client, ExitStack() as sockets:
+        assess_caller = app.state.trust.assess_caller
+        lookup_started, reconnected = asyncio.Event(), asyncio.Event()
+
+        async def _slow_first_lookup(*args: Any) -> Any:
+            if not lookup_started.is_set():
+                lookup_started.set()
+                await reconnected.wait()
+            return await assess_caller(*args)
+
+        app.state.trust.assess_caller = _slow_first_lookup
+        dead = client.websocket_connect(RELAY)
+        dead.__enter__().send_json(
+            {
+                "type": "setup",
+                "sessionId": "VX_DEAD",
+                "callSid": "CA_STEAL",
+                "from": MAYA,
+                "to": "+18005550199",
+            }
+        )
+        _wait_until(lookup_started.is_set)
+        dead.close(code=1006)
+        live = sockets.enter_context(client.websocket_connect(RELAY))
+        _start(live, "CA_STEAL")
+        _verify(live)
+        assert client.portal is not None
+        save_session = app.state.hot_state.save_session
+        dead_setup_saved = asyncio.Event()
+
+        async def _save(*args: Any, **kwargs: Any) -> bool:
+            saved = bool(await save_session(*args, **kwargs))
+            dead_setup_saved.set()
+            return saved
+
+        app.state.hot_state.save_session = _save
+        client.portal.call(reconnected.set)
+        _wait_until(dead_setup_saved.is_set)
+        dead.__exit__(None, None, None)
+        _, end = _say(live, "let me talk to a human")
+    assert _briefing(end)["verification_status"] == "VERIFIED"
+
+
+def test_transfer_joins_a_handoff_that_was_queued_after_setup() -> None:
+    with TestClient(_app()) as client, client.websocket_connect(RELAY) as ws:
+        _start(ws, "CA_LATE_ROW")
+        client.post("/webhooks/handoff", data={"CallSid": "CA_LATE_ROW", "SessionStatus": "failed"})
+        _, end = _say(ws, "let me talk to a human")
+        (row,) = client.get("/api/handoffs").json()["handoffs"]
+    assert _briefing(end)["handoff_id"] == row["handoff_id"]
+
+
+def test_operator_transfer_does_not_wait_on_the_reply_that_is_also_transferring() -> None:
+    app = _app()
+    with TestClient(app) as client:
+        append_turn = app.state.durable.append_turn
+        reply_is_saving = asyncio.Event()
+
+        async def _slow_append(
+            call_sid: str, turn_id: int, role: str, *args: Any, **kw: Any
+        ) -> Any:
+            if role == "assistant":
+                reply_is_saving.set()
+                await asyncio.sleep(0.2)
+            return await append_turn(call_sid, turn_id, role, *args, **kw)
+
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_MUTUAL")
+            _verify(ws)
+            app.state.durable.append_turn = _slow_append
+            ws.send_json(
+                {"type": "prompt", "voicePrompt": "dispute the $4,200 charge", "last": True}
+            )
+            _wait_until(reply_is_saving.is_set)
+            started = time.monotonic()
+            assert client.post("/api/calls/CA_MUTUAL/force-handoff").status_code == 200
+            assert time.monotonic() - started < 2
+            _, end = receive_turn_frames(ws)
+    assert _briefing(end)["call_sid"] == "CA_MUTUAL"
+
+
+def test_hung_session_store_does_not_hold_up_a_transfer() -> None:
+    app = _app()
+    with TestClient(app) as client, client.websocket_connect(RELAY) as ws:
+        _start(ws, "CA_HUNG_STORE")
+        get_session = app.state.hot_state.get_session
+
+        async def _hang(_: str) -> None:
+            await asyncio.sleep(30)
+
+        app.state.hot_state.get_session = _hang
+        started = time.monotonic()
+        assert client.post("/api/calls/CA_HUNG_STORE/force-handoff").status_code == 200
+        assert time.monotonic() - started < 3
+        _, end = receive_turn_frames(ws)
+        app.state.hot_state.get_session = get_session
+    assert _briefing(end)["call_sid"] == "CA_HUNG_STORE"
+
+
+def test_freeze_that_fails_after_the_caller_speaks_over_it_still_transfers() -> None:
+    app = _app(tool_filler_delay_ms=50)
+    with TestClient(app) as client:
+        freeze_started, caller_spoke = asyncio.Event(), asyncio.Event()
+
+        async def _freeze(_: str) -> None:
+            freeze_started.set()
+            await caller_spoke.wait()
+            raise OSError("card service unavailable")
+
+        app.state.durable.freeze_card = _freeze
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_OVER")
+            _verify(ws)
+            ws.send_json({"type": "prompt", "voicePrompt": "freeze my card", "last": True})
+            _wait_until(freeze_started.is_set)
+            ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": "I am locking"})
+            assert client.portal is not None
+            client.portal.call(caller_spoke.set)
+            _, end = receive_turn_frames(ws)
+    assert _briefing(end)["executed_actions"] == [
+        "freeze_card outcome unconfirmed, check before retrying"
+    ]
+
+
+def test_promised_transfer_survives_a_barge_in_and_a_failed_save() -> None:
+    app = _app()
+    with TestClient(app) as client:
+        reply_is_saving, interrupted = asyncio.Event(), asyncio.Event()
+        append_turn = app.state.durable.append_turn
+
+        async def _fail_once(call_sid: str, turn_id: int, role: str, *args: Any, **kw: Any) -> Any:
+            if role == "assistant" and not reply_is_saving.is_set():
+                reply_is_saving.set()
+                await interrupted.wait()
+                raise OSError("database unavailable")
+            return await append_turn(call_sid, turn_id, role, *args, **kw)
+
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_LOST_SAVE")
+            _verify(ws)
+            app.state.durable.append_turn = _fail_once
+            ws.send_json(
+                {"type": "prompt", "voicePrompt": "dispute the $4,200 charge", "last": True}
+            )
+            _wait_until(reply_is_saving.is_set)
+            ws.send_json({"type": "interrupt", "utteranceUntilInterrupt": "A dispute of"})
+            assert client.portal is not None
+            client.portal.call(interrupted.set)
+            _, end = receive_turn_frames(ws)
+    assert _briefing(end)["reason_code"] == "high_value_dispute"
+
+
 def test_barge_in_cannot_cancel_a_transfer_the_caller_was_promised() -> None:
     app = _app()
     with TestClient(app) as client:
@@ -615,6 +769,58 @@ def test_claiming_a_handoff_rings_the_specialist_into_the_callers_room(
     call = calls[0]
     assert (call["To"], call["From"]) == ("+15550107777", "+18005550199")
     assert _room(call["Twiml"]) == claimed.json()["conference_room"]
+
+
+def test_simultaneous_redials_ring_the_specialist_once() -> None:
+    app = _app()
+    with TestClient(app) as client:
+        client.post("/webhooks/handoff", data={"CallSid": "CA_CLICKS", "SessionStatus": "failed"})
+        rung: list[str] = []
+        ringing = asyncio.Event()
+
+        async def _dial(handoff_id: str) -> str:
+            rung.append(handoff_id)
+            ringing.set()
+            await asyncio.sleep(0.2)
+            return "specialist_dialing"
+
+        async def _claim_and_redial() -> list[int]:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+                claim = asyncio.create_task(
+                    http.post("/api/handoffs/CA_CLICKS/claim", json={"supervisor_name": "Ada"})
+                )
+                await ringing.wait()
+                redials = [http.post("/api/handoffs/CA_CLICKS/dial") for _ in range(3)]
+                responses = await asyncio.gather(claim, *redials)
+                return [response.status_code for response in responses]
+
+        app.state.specialist_dialer.dial = _dial
+        assert client.portal is not None
+        statuses = client.portal.call(_claim_and_redial)
+    assert statuses == [200, 409, 409, 409]
+    assert rung == ["CA_CLICKS"]
+
+
+async def test_late_write_cannot_reopen_a_call_that_was_handed_off() -> None:
+    store = SQLiteDurableStore(":memory:")
+    await store.init_schema()
+    call = {
+        "call_sid": "CA_DONE",
+        "session_id": "VX_DONE",
+        "caller_phone": MAYA,
+        "caller_masked": "***0100",
+        "stage": "HANDOFF_IN_PROGRESS",
+        "status": "HANDOFF",
+        "guardrail": {},
+        "ended_at": "2026-12-29T00:00:00Z",
+    }
+    await store.upsert_call(call)
+    await store.upsert_call({**call, "stage": "LISTENING", "status": "LIVE", "ended_at": None})
+    saved = await store.get_call_detail("CA_DONE")
+    await store.close()
+    assert saved is not None
+    assert (saved["status"], saved["ended_at"]) == ("HANDOFF", "2026-12-29T00:00:00Z")
 
 
 def test_unclaimed_handoff_cannot_ring_the_specialist() -> None:

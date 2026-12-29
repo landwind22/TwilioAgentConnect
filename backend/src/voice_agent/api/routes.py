@@ -175,7 +175,12 @@ async def claim_handoff(
                 detail="Handoff is no longer in QUEUED status.",
             )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Handoff not found.")
-    return await _ring_specialist(updated, request)
+    dialed = await _ring_specialist(handoff_id, request)
+    return dialed or {
+        **updated,
+        "dial_status": DIALING,
+        "conference_room": conference_room(handoff_id),
+    }
 
 
 @router.post("/handoffs/{handoff_id}/dial")
@@ -184,20 +189,23 @@ async def dial_specialist_again(handoff_id: str, request: Request) -> dict[str, 
     handoff = next((h for h in handoffs if h["handoff_id"] == handoff_id), None)
     if handoff is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Handoff not found.")
-    if handoff["status"] != "CLAIMED" or handoff["dial_status"] == DIALING:
+    dialed = await _ring_specialist(handoff_id, request)
+    if dialed is None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Only a claimed handoff whose specialist has not been called can be dialed.",
         )
-    return await _ring_specialist(handoff, request)
+    return dialed
 
 
-async def _ring_specialist(handoff: dict[str, Any], request: Request) -> dict[str, Any]:
+async def _ring_specialist(handoff_id: str, request: Request) -> dict[str, Any] | None:
     state = request.app.state
-    handoff_id = str(handoff["handoff_id"])
+    reserved = await state.durable.reserve_handoff_dial(handoff_id, DIALING)
+    if reserved is None:
+        return None
     dial_status = await state.specialist_dialer.dial(handoff_id)
     saved = await state.durable.set_handoff_dial_status(handoff_id, dial_status)
-    updated = {**(saved or handoff), "conference_room": conference_room(handoff_id)}
+    updated = {**(saved or reserved), "conference_room": conference_room(handoff_id)}
     await state.ops_bus.publish("handoff_updated", updated)
     return updated
 
