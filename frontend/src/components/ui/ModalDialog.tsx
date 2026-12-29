@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, type ReactNode, type RefObject } from "react";
+import { MAIN_CONTENT_ID, moveFocusTo } from "@/lib/focus";
 
 interface ModalDialogProps {
   open: boolean;
@@ -52,6 +53,8 @@ export function ModalDialog({
       }
       if (opener?.isConnected) {
         opener.focus();
+      } else {
+        moveFocusTo(MAIN_CONTENT_ID);
       }
     };
   }, [initialFocusRef, open]);

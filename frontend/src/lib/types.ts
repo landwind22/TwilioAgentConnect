@@ -189,7 +189,8 @@ export interface HandoffRecord {
     | "manual_join_required"
     | "specialist_dial_configured"
     | "specialist_dialing"
-    | "specialist_dial_failed";
+    | "specialist_dial_failed"
+    | null;
   packet: HandoffPacket;
   created_at: string;
   updated_at: string;

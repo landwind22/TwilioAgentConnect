@@ -164,6 +164,7 @@ export const TopBar = memo(function TopBar({
                 onClick={onOpenShortcuts}
                 aria-label="Keyboard shortcuts and system info"
                 aria-haspopup="dialog"
+                aria-keyshortcuts="Alt+/"
                 className="ops-transition ops-touch-target ops-btn-secondary inline-flex min-h-8 min-w-8 shrink-0 items-center justify-center rounded-[6px]"
                 style={{ color: "var(--text-secondary)" }}
               >

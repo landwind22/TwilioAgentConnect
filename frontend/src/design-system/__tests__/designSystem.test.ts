@@ -195,6 +195,23 @@ describe("Aegis Voice 3-layer DTCG design system", () => {
     }
   });
 
+  it.each(["light", "dark"] as const)(
+    "keeps high-contrast %s text at 7:1 on every neutral background, hovered and pressed included",
+    (theme) => {
+      const palette = { ...tokens.semantic[theme], ...tokens.semantic.highContrast[theme] };
+      const textTokens = ["text-primary", "text-secondary", "text-muted", "ok", "warn", "danger"] as const;
+      const backgrounds = ["bg-surface", "bg-canvas", "bg-rail", "bg-hover", "bg-active"] as const;
+      for (const text of textTokens) {
+        for (const background of backgrounds) {
+          expect(
+            contrastRatio(toHex(palette[text].$value), toHex(palette[background].$value)),
+            `${text} on ${background}`,
+          ).toBeGreaterThanOrEqual(7.0);
+        }
+      }
+    },
+  );
+
   it("passes WCAG 2.2 AAA (>=7.0:1) in prefers-contrast: more for both themes", () => {
     const l = tokens.semantic.light;
     const lh = tokens.semantic.highContrast.light;

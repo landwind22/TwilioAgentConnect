@@ -62,6 +62,7 @@
   --p-emerald-400: #34d399;
   --p-emerald-700: #047857;
   --p-emerald-800: #065f46;
+  --p-emerald-900: #064e3b;
   --p-emerald-950: #06281e;
 
   --p-amber-50: #fffbeb;
@@ -79,6 +80,7 @@
   --p-crimson-400: #f87171;
   --p-crimson-700: #b91c1c;
   --p-crimson-800: #991b1b;
+  --p-crimson-850: #7f1d1d;
   --p-crimson-900: #450a0a;
   --p-crimson-950: #2c0f0f;
 
@@ -184,6 +186,7 @@
     --p-emerald-400: oklch(0.7729 0.1535 163.22);
     --p-emerald-700: oklch(0.5081 0.1049 165.61);
     --p-emerald-800: oklch(0.4318 0.0865 166.91);
+    --p-emerald-900: oklch(0.3780 0.0730 168.94);
     --p-emerald-950: oklch(0.2491 0.0434 169.58);
 
     --p-amber-50: oklch(0.9869 0.0214 95.28);
@@ -201,6 +204,7 @@
     --p-crimson-400: oklch(0.7106 0.1661 22.22);
     --p-crimson-700: oklch(0.5054 0.1905 27.52);
     --p-crimson-800: oklch(0.4437 0.1613 26.90);
+    --p-crimson-850: oklch(0.3958 0.1331 25.72);
     --p-crimson-900: oklch(0.2575 0.0886 26.04);
     --p-crimson-950: oklch(0.2147 0.0482 21.95);
   }
@@ -256,9 +260,9 @@
     --accent: var(--p-cobalt-800);
     --accent-hover: var(--p-cobalt-950);
     --accent-text: var(--p-cobalt-800);
-    --ok: var(--p-emerald-800);
+    --ok: var(--p-emerald-900);
     --warn: var(--p-amber-900);
-    --danger: var(--p-crimson-800);
+    --danger: var(--p-crimson-850);
     --danger-active-bg: var(--p-crimson-50);
   }
 
@@ -273,7 +277,7 @@
     --accent-text: var(--p-cobalt-200);
     --ok: var(--p-emerald-300);
     --warn: var(--p-amber-300);
-    --danger: var(--p-crimson-300);
+    --danger: var(--p-crimson-200);
   }
 }
 
@@ -323,9 +327,17 @@ select {
   caret-color: var(--accent);
 }
 
+::placeholder {
+  color: var(--text-muted);
+}
+
 :focus-visible {
   outline: 2px solid var(--ring-focus);
   outline-offset: 2px;
+}
+
+.ops-row-btn:focus-visible {
+  outline-offset: -4px;
 }
 
 @layer base {

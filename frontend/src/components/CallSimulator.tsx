@@ -18,9 +18,12 @@ import {
 import { Badge } from "@/components/ui/Badge";
 import { useRelaySimulator } from "@/lib/api";
 import { useBrowserVoice } from "@/lib/browser-voice";
+import { moveFocusTo, returnFocusTo } from "@/lib/focus";
+import { maskDigits } from "@/lib/redaction";
 
 interface CallSimulatorProps {
   onCallStarted: (callSid: string) => void;
+  identityVerified?: boolean;
 }
 
 type SimulatorMobileView = "controls" | "conversation" | "frames";
@@ -129,7 +132,13 @@ function matchesDesktopQuery(): boolean {
   return window.matchMedia?.(DESKTOP_QUERY).matches ?? false;
 }
 
-export const CallSimulator = memo(function CallSimulator({ onCallStarted }: CallSimulatorProps) {
+const START_CALL_ID = "sim-start-call";
+const returnFocusToConversationTab = returnFocusTo("sim-tab-conversation");
+
+export const CallSimulator = memo(function CallSimulator({
+  onCallStarted,
+  identityVerified = false,
+}: CallSimulatorProps) {
   const [selectedPresetId, setSelectedPresetId] = useState(PRESETS[0].id);
   const [utterance, setUtterance] = useState("");
   const [language, setLanguage] = useState<LanguageCode>("en-US");
@@ -138,8 +147,9 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
   const [demoLabel, setDemoLabel] = useState("");
   const [mobileView, setMobileView] = useState<SimulatorMobileView>("controls");
 
-  const logRef = useRef<HTMLOListElement | null>(null);
+  const logRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const controlsRef = useRef<HTMLElement | null>(null);
   const mobileTabRefs = useRef<Record<SimulatorMobileView, HTMLButtonElement | null>>({
     controls: null,
     conversation: null,
@@ -172,6 +182,7 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
 
   const sim = useRelaySimulator(onCallStarted, {
     onAssistantClause: voice.speakClause,
+    identityVerified,
   });
   sendPromptRef.current = sim.sendPrompt;
   sendInterruptRef.current = sim.sendInterrupt;
@@ -211,6 +222,11 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
 
   useEffect(() => () => clearDemoTimers(), [clearDemoTimers]);
 
+  const { stopListening } = voice;
+  useEffect(() => {
+    if (!sim.connected) stopListening();
+  }, [sim.connected, stopListening]);
+
   useEffect(() => {
     if (
       demoStep > 0 &&
@@ -232,11 +248,18 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
     voice.resetTurnSpeech();
   }, [stopDemo, voice]);
 
+  const showConversation = useCallback(() => {
+    stickToBottomRef.current = true;
+    if (!isDesktop && controlsRef.current?.contains(document.activeElement)) {
+      mobileTabRefs.current.conversation?.focus();
+    }
+    setMobileView("conversation");
+  }, [isDesktop]);
+
   const runJudgeDemo = useCallback(() => {
     resetForNewCall();
-    stickToBottomRef.current = true;
+    showConversation();
     setSelectedPresetId("verified_freeze");
-    setMobileView("conversation");
     setDemoStep(1);
     setDemoLabel("Starting live Maya Lin ConversationRelay call");
     sim.startCall({
@@ -286,7 +309,7 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
       setDemoStep(0);
       setDemoLabel("");
     });
-  }, [resetForNewCall, scheduleDemo, sim, voice]);
+  }, [resetForNewCall, scheduleDemo, showConversation, sim, voice]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -339,6 +362,9 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
     }
   };
 
+  const interruptible =
+    sim.connected && !sim.handoffData && (sim.canInterrupt || voice.speaking);
+
   return (
     <div className="flex min-h-0 flex-1 flex-col xl:h-full">
       <div
@@ -387,6 +413,7 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
           </span>
           <button
             type="button"
+            ref={returnFocusToConversationTab}
             onClick={stopDemo}
             className="ops-transition ops-touch-target ops-btn-danger shrink-0 rounded-[5px] px-2.5 py-1 text-[11px] font-medium"
           >
@@ -415,6 +442,7 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
 
       <div className="flex min-h-0 flex-1 flex-col xl:grid xl:grid-cols-[340px_1fr_360px] xl:grid-rows-[minmax(0,1fr)]">
         <section
+          ref={controlsRef}
           id="sim-panel-controls"
           {...tabPanelProps("controls")}
           aria-label="Simulator controls"
@@ -499,11 +527,11 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
 
           <div className="flex gap-2">
             <button
+              id={START_CALL_ID}
               type="button"
               onClick={() => {
                 resetForNewCall();
-                stickToBottomRef.current = true;
-                setMobileView("conversation");
+                showConversation();
                 sim.startCall({
                   fromNumber: activePreset.fromNumber,
                   customParameters: activePreset.customParameters,
@@ -518,7 +546,10 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
             <button
               type="button"
               disabled={!sim.connected}
-              onClick={handleEndCall}
+              onClick={() => {
+                handleEndCall();
+                moveFocusTo(START_CALL_ID);
+              }}
               className="ops-transition ops-touch-target ops-btn-secondary inline-flex items-center justify-center gap-1.5 rounded-[6px] px-3 py-2 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
             >
               <PhoneOff className="h-4 w-4" strokeWidth={1.6} aria-hidden="true" />
@@ -585,7 +616,7 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
                   type="button"
                   disabled={!sim.connected}
                   onClick={() => {
-                    voice.resetTurnSpeech();
+                    if (!identityVerified) voice.resetTurnSpeech();
                     sim.sendDtmf(digit);
                   }}
                   aria-label={`DTMF ${digit}`}
@@ -684,10 +715,12 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
 
               <button
                 type="button"
-                disabled={!sim.connected || Boolean(sim.handoffData) || (!sim.canInterrupt && !voice.speaking)}
-                onClick={handleInterrupt}
-                className={`ops-transition ops-touch-target inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-40 ${
-                  sim.canInterrupt || voice.speaking ? "ops-btn-warn" : "ops-btn-secondary"
+                aria-disabled={!interruptible}
+                onClick={() => {
+                  if (interruptible) handleInterrupt();
+                }}
+                className={`ops-transition ops-touch-target inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12px] font-medium aria-disabled:cursor-not-allowed aria-disabled:opacity-40 ${
+                  interruptible ? "ops-btn-warn" : "ops-btn-secondary"
                 }`}
               >
                 <Scissors className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden="true" />
@@ -702,72 +735,68 @@ export const CallSimulator = memo(function CallSimulator({ onCallStarted }: Call
               aria-live="polite"
               className="ops-alert ops-alert-accent rounded-none border-x-0 border-t-0"
             >
-              Listening: “{voice.interimTranscript}”
+              Listening: “{maskDigits(voice.interimTranscript)}”
             </div>
           )}
 
-          <ol
+          <div
             ref={logRef}
             onScroll={handleLogScroll}
             role="log"
             aria-live="polite"
             aria-relevant="additions text"
             aria-label="Simulated conversation transcript"
-            className="max-h-[55dvh] min-h-0 flex-1 space-y-2.5 overflow-y-auto p-4 lg:max-h-[65dvh] xl:max-h-none"
+            className="max-h-[55dvh] min-h-0 flex-1 overflow-y-auto p-4 lg:max-h-[65dvh] xl:max-h-none"
           >
-            {sim.messages.length === 0 ? (
-              <li className="text-[13px]" style={{ color: "var(--text-secondary)" }}>
-                Click <strong>Run Live Judge Demo</strong> for a 16-second end-to-end attack, DTMF, STT
-                failover, freeze, and warm-handoff walkthrough—or click <strong>Start Call</strong> to
-                drive it manually.
-              </li>
-            ) : (
-              sim.messages.map((msg) => (
-                <li
-                  key={msg.id}
-                  className="ops-virtual-item max-w-[70ch] rounded-[6px] border px-3 py-2"
-                  style={{
-                    backgroundColor:
-                      msg.role === "user"
-                        ? "var(--bg-rail)"
-                        : msg.role === "system"
-                          ? "var(--warn-tint)"
-                          : "var(--bg-surface)",
-                    borderColor:
-                      msg.role === "system" || msg.interrupted
-                        ? "var(--warn-border)"
-                        : "var(--border-rule)",
-                  }}
-                >
-                  <div className="flex items-center gap-2 pb-0.5 text-[11px] font-semibold">
-                    <span>
-                      {msg.role === "user"
-                        ? "Caller"
-                        : msg.role === "system"
-                          ? "Handoff Event"
-                          : "Aegis Agent"}
-                    </span>
-                    {msg.streaming && (
-                      <span style={{ color: "var(--accent-text)" }}>Streaming…</span>
-                    )}
-                    {msg.interrupted && (
-                      <span style={{ color: "var(--warn)" }}>Interrupted</span>
-                    )}
-                  </div>
-                  <p className="text-[13px] leading-relaxed">{msg.text}</p>
-                  {msg.handoffData && (
-                    <pre
-                      tabIndex={0}
-                      aria-label="Warm handoff data JSON"
-                      className="font-mono-tech mt-2 overflow-x-auto text-[11px]"
-                    >
-                      {msg.handoffData}
-                    </pre>
-                  )}
+            <ol className="space-y-2.5">
+              {sim.messages.length === 0 ? (
+                <li className="text-[13px]" style={{ color: "var(--text-secondary)" }}>
+                  Click <strong>Run Live Judge Demo</strong> for a 16-second end-to-end attack, DTMF, STT
+                  failover, freeze, and warm-handoff walkthrough—or click <strong>Start Call</strong> to
+                  drive it manually.
                 </li>
-              ))
-            )}
-          </ol>
+              ) : (
+                sim.messages.map((msg) => (
+                  <li
+                    key={msg.id}
+                    className="ops-virtual-item max-w-[70ch] rounded-[6px] border px-3 py-2"
+                    style={{
+                      backgroundColor:
+                        msg.role === "user"
+                          ? "var(--bg-rail)"
+                          : msg.role === "system"
+                            ? "var(--warn-tint)"
+                            : "var(--bg-surface)",
+                      borderColor:
+                        msg.role === "system" || msg.interrupted
+                          ? "var(--warn-border)"
+                          : "var(--border-rule)",
+                    }}
+                  >
+                    <div className="flex items-center gap-2 pb-0.5 text-[11px] font-semibold">
+                      <span>{msg.title}</span>
+                      {msg.streaming && (
+                        <span style={{ color: "var(--accent-text)" }}>Streaming…</span>
+                      )}
+                      {msg.interrupted && (
+                        <span style={{ color: "var(--warn)" }}>Interrupted</span>
+                      )}
+                    </div>
+                    <p className="text-[13px] leading-relaxed">{msg.text}</p>
+                    {msg.handoffData && (
+                      <pre
+                        tabIndex={0}
+                        aria-label="Warm handoff data JSON"
+                        className="font-mono-tech mt-2 overflow-x-auto text-[11px]"
+                      >
+                        {msg.handoffData}
+                      </pre>
+                    )}
+                  </li>
+                ))
+              )}
+            </ol>
+          </div>
 
           <div className="ops-surface ops-no-print shrink-0 space-y-2 border-t p-3">
             <div className="flex flex-nowrap gap-1.5 overflow-x-auto pb-1 md:flex-wrap md:overflow-visible md:pb-0">

@@ -175,6 +175,8 @@ describe("Aegis Voice Command Center components", () => {
       <HandoffDesk
         handoffs={[MOCK_HANDOFF]}
         busyId={null}
+        dialing={false}
+        onDial={vi.fn()}
         onClaim={onClaim}
         onResolve={onResolve}
       />,
@@ -316,15 +318,13 @@ describe("Aegis Voice Command Center components", () => {
 
   it("renders cumulative TTFT pin marker in LatencyWaterfall", () => {
     render(<LatencyWaterfall turns={MOCK_CALL.turns} budgetMs={500} warnMs={700} />);
-    expect(screen.getByTestId("ttft-marker")).toHaveAttribute(
-      "aria-label",
-      "Cumulative TTFT 120 ms",
-    );
+    expect(screen.getByTestId("ttft-marker")).not.toHaveAttribute("aria-label");
+    expect(screen.getByRole("img", { name: /TTFT 120 ms/ })).toBeInTheDocument();
   });
 
   it("disables Interrupt button in CallSimulator when not streaming", () => {
     render(<CallSimulator onCallStarted={vi.fn()} />);
-    expect(screen.getByRole("button", { name: /interrupt \/ barge-in/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /interrupt \/ barge-in/i })).toHaveAttribute("aria-disabled", "true");
   });
 
   it("displays conference_room and dial_status for claimed handoffs in HandoffDesk", () => {
@@ -340,6 +340,8 @@ describe("Aegis Voice Command Center components", () => {
           },
         ]}
         busyId={null}
+        dialing={false}
+        onDial={vi.fn()}
         onClaim={vi.fn()}
         onResolve={vi.fn()}
       />,
@@ -383,21 +385,21 @@ describe("Aegis Voice Command Center components", () => {
       const input = screen.getByLabelText(/caller utterance/i);
       fireEvent.change(input, { target: { value: "Hello" } });
       fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
-      expect(interruptBtn).toBeDisabled();
+      expect(interruptBtn).toHaveAttribute("aria-disabled", "true");
 
       await act(async () => {
         sockets[0].onmessage?.({
           data: JSON.stringify({ type: "text", token: "Sure, ", last: false }),
         });
       });
-      await vi.waitFor(() => expect(interruptBtn).toBeEnabled());
+      await vi.waitFor(() => expect(interruptBtn).toHaveAttribute("aria-disabled", "false"));
 
       await act(async () => {
         sockets[0].onmessage?.({
           data: JSON.stringify({ type: "text", token: "done.", last: true }),
         });
       });
-      await vi.waitFor(() => expect(interruptBtn).toBeDisabled());
+      await vi.waitFor(() => expect(interruptBtn).toHaveAttribute("aria-disabled", "true"));
     } finally {
       vi.unstubAllGlobals();
     }
@@ -619,6 +621,8 @@ describe("Aegis Voice Command Center components", () => {
           },
         ]}
         busyId={null}
+        dialing={false}
+        onDial={vi.fn()}
         onClaim={vi.fn()}
         onResolve={vi.fn()}
       />,
@@ -1051,6 +1055,7 @@ describe("Aegis Voice Command Center components", () => {
         ),
       ).toBe(true);
 
+      fireEvent.click(screen.getByRole("button", { name: /Muéstrame mis transacciones/ }));
       await act(async () => {
         sockets[0].onmessage?.({
           data: JSON.stringify({
@@ -1073,6 +1078,7 @@ describe("Aegis Voice Command Center components", () => {
       expect(interruptFrames[interruptFrames.length - 1].utteranceUntilInterrupt).toBe("");
 
       const speakCountBeforeEnd = spokenUtterances.length;
+      fireEvent.click(screen.getByRole("button", { name: /Muéstrame mis transacciones/ }));
       await act(async () => {
         sockets[0].onmessage?.({
           data: JSON.stringify({
@@ -1242,7 +1248,7 @@ describe("Aegis Voice Command Center components", () => {
       fireEvent.click(drainBtn);
       const drainDialog = await screen.findByRole("alertdialog", { name: "Drain this voice node?" });
       expect(within(drainDialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
-      fireEvent.keyDown(window, { key: "?" });
+      fireEvent.keyDown(window, { key: "/", altKey: true });
       expect(screen.queryByRole("dialog", { name: /keyboard shortcuts/i })).not.toBeInTheDocument();
       fireEvent.pointerDown(within(drainDialog).getByText("Drain this voice node?"));
       fireEvent.click(drainDialog);
@@ -1271,12 +1277,15 @@ describe("Aegis Voice Command Center components", () => {
       expect(handoffCalls).toEqual(["CA_UI_1"]);
 
       const simInput = screen.getByLabelText(/caller utterance/i);
-      fireEvent.keyDown(simInput, { key: "?" });
+      fireEvent.keyDown(simInput, { key: "/", altKey: true });
+      fireEvent.keyDown(window, { key: "?", shiftKey: true });
+      fireEvent.keyDown(window, { key: "/" });
       expect(screen.queryByRole("dialog", { name: /keyboard shortcuts/i })).not.toBeInTheDocument();
 
-      fireEvent.keyDown(window, { key: "?" });
+      fireEvent.keyDown(window, { key: "/", altKey: true });
       const shortcuts = await screen.findByRole("dialog", { name: /keyboard shortcuts/i });
       expect(shortcuts).toHaveTextContent("Alt + 1");
+      expect(shortcuts).toHaveTextContent("Alt + /");
       fireEvent.keyDown(shortcuts, { key: "Escape" });
       expect(screen.queryByRole("dialog", { name: /keyboard shortcuts/i })).not.toBeInTheDocument();
 
@@ -1312,6 +1321,8 @@ describe("Aegis Voice Command Center components", () => {
           },
         ]}
         busyId={null}
+        dialing={false}
+        onDial={vi.fn()}
         onClaim={vi.fn()}
         onResolve={vi.fn()}
       />,
@@ -1407,10 +1418,14 @@ function stubRelaySocket() {
     readyState = 1;
     onopen: (() => void) | null = null;
     onmessage: ((event: { data: string }) => void) | null = null;
+    onclose: (() => void) | null = null;
     send = (raw: string) => {
       sent.push(JSON.parse(raw) as Record<string, unknown>);
     };
-    close = close;
+    close = (...args: unknown[]) => {
+      close(...args);
+      this.onclose?.();
+    };
     constructor() {
       sockets.push(this);
       queueMicrotask(() => this.onopen?.());
@@ -1420,6 +1435,56 @@ function stubRelaySocket() {
   const receive = (frame: Record<string, unknown>) =>
     act(() => sockets.at(-1)?.onmessage?.({ data: JSON.stringify(frame) }));
   return { sent, close, receive };
+}
+
+const CLAIMED_HANDOFF: HandoffRecord = {
+  ...MOCK_HANDOFF,
+  status: "CLAIMED",
+  claimed_by: "Jordan Hayes",
+  conference_room: "aegis-handoff-HO-TEST1234",
+  dial_status: "specialist_dial_failed",
+};
+
+const interruptButton = () => screen.getByRole("button", { name: /interrupt \/ barge-in/i });
+
+function quickPrompt(name: RegExp) {
+  fireEvent.click(screen.getByRole("button", { name }));
+}
+
+async function openConsole(tab?: RegExp) {
+  await act(async () => {
+    render(<CommandCenterPage />);
+  });
+  if (tab) fireEvent.click(screen.getAllByRole("button", { name: tab })[0]);
+}
+
+function deferred<T>() {
+  let resolve: (value: T) => void = () => {};
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+function stubMicrophone() {
+  const recognitions: MockRecognition[] = [];
+  class MockRecognition {
+    onresult: ((event: unknown) => void) | null = null;
+    start = vi.fn();
+    stop = vi.fn();
+    constructor() {
+      recognitions.push(this);
+    }
+  }
+  vi.stubGlobal("SpeechRecognition", MockRecognition);
+  const hear = (transcript: string) =>
+    act(() =>
+      recognitions.at(-1)?.onresult?.({
+        resultIndex: 0,
+        results: [Object.assign([{ transcript }], { isFinal: false })],
+      }),
+    );
+  return { recognitions, hear };
 }
 
 async function startSimulatedCall() {
@@ -1585,6 +1650,94 @@ describe("Operator console never shows wrong or stale state", () => {
     expect(screen.getByRole("table")).toHaveTextContent("Verified card freeze happy path");
   });
 
+  it("shows the catalog error until the catalog loads, and leaves other errors alone", async () => {
+    let catalogUp = false;
+    let backendUp = true;
+    stubConsole((url) => {
+      if (url === "/api/ops/evals/scenarios" && !catalogUp) return json({ detail: "boom" }, 500);
+      if (url === "/api/ops/system/status" && !backendUp) return json({ detail: "down" }, 503);
+      return undefined;
+    });
+    const { receive } = stubRelaySocket();
+    await openConsole(/eval lab/i);
+    const refreshFromFeed = async (expected: RegExp) => {
+      receive({ type: "turn_completed", timestamp: "", payload: {} });
+      await act(() => new Promise((done) => setTimeout(done, 300)));
+      expect(screen.getByRole("alert")).toHaveTextContent(expected);
+    };
+    await refreshFromFeed(/failed to load evaluation scenarios/i);
+    backendUp = false;
+    await refreshFromFeed(/backend unreachable/i);
+
+    catalogUp = true;
+    const retry = screen.getByRole("button", { name: "Retry loading scenarios" });
+    retry.focus();
+    await act(async () => {
+      fireEvent.click(retry);
+    });
+    expect(screen.getByRole("table")).toHaveTextContent("Verified card freeze happy path");
+    expect(screen.getByRole("main")).toHaveFocus();
+    expect(screen.getByRole("alert")).toHaveTextContent(/backend unreachable/i);
+
+    backendUp = true;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it.each(["Start Call", "Run Live Judge Demo"])(
+    "moves focus to the Conversation tab when %s hides the phone controls",
+    async (name) => {
+      stubRelaySocket();
+      render(<CallSimulator onCallStarted={vi.fn()} />);
+      const launch = screen.getByRole("button", { name });
+      launch.focus();
+      await act(async () => {
+        fireEvent.click(launch);
+      });
+      const tab = screen.getByRole("tab", { name: "Conversation" });
+      expect(tab).toHaveFocus();
+      expect(tab).toHaveAttribute("aria-selected", "true");
+    },
+  );
+
+  it("keeps keyboard focus on a usable control after End", async () => {
+    vi.stubGlobal("matchMedia", () => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    stubRelaySocket();
+    render(<CallSimulator onCallStarted={vi.fn()} />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^start call$/i }));
+    });
+    const end = screen.getByRole("button", { name: "End" });
+    expect(end).toBeEnabled();
+    end.focus();
+    await act(async () => {
+      fireEvent.click(end);
+    });
+    expect(screen.getByRole("button", { name: /^start call$/i })).toHaveFocus();
+  });
+
+  it("leaves focus on Start Call on desktop, where the controls stay on screen", async () => {
+    vi.stubGlobal("matchMedia", () => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    stubRelaySocket();
+    render(<CallSimulator onCallStarted={vi.fn()} />);
+    const launch = screen.getByRole("button", { name: /^start call$/i });
+    launch.focus();
+    await act(async () => {
+      fireEvent.click(launch);
+    });
+    expect(launch).toHaveFocus();
+  });
+
   it("masks PIN digits and card data on screen while sending the real values", async () => {
     const { sent } = stubRelaySocket();
     await startSimulatedCall();
@@ -1637,5 +1790,421 @@ describe("Operator console never shows wrong or stale state", () => {
     fireEvent.click(screen.getByRole("button", { name: /^end$/i }));
     expect(close).toHaveBeenCalledWith(1000, "caller hung up");
     expect(screen.getByRole("log")).not.toHaveTextContent(/streaming/i);
+  });
+
+  it("drops reply tokens that were in flight when the caller interrupted", async () => {
+    const { receive } = stubRelaySocket();
+    await startSimulatedCall();
+    quickPrompt(/Send prompt: Check my/);
+    receive({ type: "text", token: "Once your identity ", last: false });
+    fireEvent.click(interruptButton());
+    receive({ type: "text", token: "is verified ", last: false });
+    expect(screen.getByRole("log")).toHaveTextContent("Interrupted");
+    expect(screen.getByRole("log")).not.toHaveTextContent(/streaming|is verified/i);
+    expect(interruptButton()).toHaveAttribute("aria-disabled", "true");
+
+    quickPrompt(/Send prompt: Please freeze/);
+    receive({ type: "text", token: "Card frozen.", last: true });
+    expect(screen.getByRole("log")).toHaveTextContent("Card frozen.");
+  });
+
+  it("shows the greeting of a call started after an interrupted one", async () => {
+    const { receive } = stubRelaySocket();
+    await startSimulatedCall();
+    receive({ type: "text", token: "Hello ", last: false });
+    fireEvent.click(interruptButton());
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^restart call$/i }));
+    });
+    receive({ type: "text", token: "Welcome back.", last: true });
+    expect(screen.getByRole("log")).toHaveTextContent("Welcome back.");
+  });
+
+  it("drops the rest of a reply that a PIN keypress cancelled, but shows the answer to the PIN", async () => {
+    const { receive } = stubRelaySocket();
+    await startSimulatedCall();
+    quickPrompt(/Send prompt: Check my/);
+    receive({ type: "text", token: "First, enter ", last: false });
+    fireEvent.click(screen.getByRole("button", { name: "DTMF 4" }));
+    receive({ type: "text", token: "your PIN ", last: false });
+    expect(screen.getByRole("log")).toHaveTextContent("Interrupted");
+    expect(screen.getByRole("log")).not.toHaveTextContent(/streaming|your PIN/i);
+    receive({ type: "text", token: "Thank you, Maya.", last: true });
+    expect(screen.getByRole("log")).toHaveTextContent("Thank you, Maya.");
+  });
+
+  it("keeps one reply bubble when a relay event lands in the middle of it", async () => {
+    const { receive } = stubRelaySocket();
+    await startSimulatedCall();
+    quickPrompt(/Send prompt: Check my/);
+    receive({ type: "text", token: "You have ", last: false });
+    fireEvent.click(screen.getByRole("button", { name: /trigger stt failover/i }));
+    receive({ type: "text", token: "two charges.", last: false });
+    receive({ type: "text", token: "", last: true });
+    const log = within(screen.getByRole("log"));
+    expect(log.getAllByText(/You have/).map((reply) => reply.textContent)).toEqual([
+      "You have two charges.",
+    ]);
+    expect(screen.getByRole("log")).not.toHaveTextContent(/streaming/i);
+  });
+
+  it("keeps a reply streaming when a verified caller presses a key the server ignores", async () => {
+    stubConsole((url) =>
+      url.startsWith("/api/ops/calls/CA_SIM_")
+        ? json({ ...MOCK_CALL, call_sid: url.split("/").at(-1) })
+        : undefined,
+    );
+    const { receive } = stubRelaySocket();
+    await openConsole(/call simulator/i);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^start call$/i }));
+    });
+    await act(async () => {
+      receive({ type: "text", token: "Hello Maya.", last: true });
+    });
+    quickPrompt(/Send prompt: Check my/);
+    receive({ type: "text", token: "You have ", last: false });
+    fireEvent.click(screen.getByRole("button", { name: "DTMF 4" }));
+    expect(screen.getByRole("log")).toHaveTextContent("[DTMF •]");
+    expect(screen.getByRole("log")).not.toHaveTextContent("Interrupted");
+    receive({ type: "text", token: "two charges.", last: true });
+    expect(screen.getByText("You have two charges.")).toBeInTheDocument();
+  });
+
+  it("releases the microphone when the relay ends the call", async () => {
+    const { recognitions } = stubMicrophone();
+    const { receive } = stubRelaySocket();
+    await startSimulatedCall();
+    fireEvent.click(screen.getByRole("button", { name: "Voice Mic" }));
+    expect(screen.getByRole("button", { name: "Voice Mic" })).toHaveAttribute("aria-pressed", "true");
+    receive({ type: "end", handoffData: "{}" });
+    expect(recognitions[0].stop).toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Voice Mic" })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("never shows spoken digits in the live transcript line", async () => {
+    const { hear } = stubMicrophone();
+    stubRelaySocket();
+    await startSimulatedCall();
+    fireEvent.click(screen.getByRole("button", { name: "Voice Mic" }));
+    hear("my card is 4111 1111 11");
+    const line = screen.getByText(/Listening: /);
+    expect(line).toHaveTextContent("my card is");
+    expect(line).not.toHaveTextContent(/\d/);
+  });
+
+  it("titles relay events by what happened, and nests them in a real list", async () => {
+    const { receive } = stubRelaySocket();
+    await startSimulatedCall();
+    fireEvent.click(screen.getByRole("button", { name: /trigger stt failover/i }));
+    receive({ type: "language", ttsLanguage: "es-US" });
+    const items = () => within(within(screen.getByRole("log")).getByRole("list")).getAllByRole("listitem");
+    expect(items().map((item) => item.textContent)).toEqual([
+      expect.stringMatching(/^Provider Failover/),
+      expect.stringMatching(/^Language Change/),
+    ]);
+    receive({ type: "end", handoffData: "{}" });
+    expect(items()[2]).toHaveTextContent(/^Handoff Event/);
+  });
+
+  it("reports a simulated call as started once the backend has answered, not before", async () => {
+    const { receive } = stubRelaySocket();
+    const onCallStarted = vi.fn();
+    render(<CallSimulator onCallStarted={onCallStarted} />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^start call$/i }));
+    });
+    expect(onCallStarted).not.toHaveBeenCalled();
+    receive({ type: "text", token: "Hello ", last: false });
+    receive({ type: "text", token: "Maya.", last: true });
+    expect(onCallStarted).toHaveBeenCalledTimes(1);
+    expect(onCallStarted).toHaveBeenCalledWith(expect.stringMatching(/^CA_SIM_/));
+  });
+
+  it("keeps the desk on the case being read when a newer one arrives", () => {
+    const onClaim = vi.fn();
+    const desk = (handoffs: HandoffRecord[]) => (
+      <HandoffDesk
+        handoffs={handoffs}
+        busyId={null}
+        dialing={false}
+        onDial={vi.fn()}
+        onClaim={onClaim}
+        onResolve={vi.fn()}
+      />
+    );
+    const newer = { ...MOCK_HANDOFF, handoff_id: "HO-NEWER" };
+    const { rerender } = render(desk([]));
+    rerender(desk([MOCK_HANDOFF]));
+    rerender(desk([newer, MOCK_HANDOFF]));
+    fireEvent.click(screen.getByRole("button", { name: /claim handoff/i }));
+    expect(onClaim).toHaveBeenCalledWith("HO-TEST1234", "Jordan Hayes");
+  });
+
+  it("rings the specialist again once per click, then reports what the server did", async () => {
+    let handoff = CLAIMED_HANDOFF;
+    const dials: Array<ReturnType<typeof deferred<Response>>> = [];
+    stubConsole((url) => {
+      if (url === "/api/ops/handoffs") return json({ handoffs: [handoff] });
+      if (url !== "/api/ops/handoffs/HO-TEST1234/dial") return undefined;
+      dials.push(deferred<Response>());
+      return dials[dials.length - 1].promise;
+    });
+    await openConsole(/handoff queue/i);
+    const redial = () => screen.getByRole("button", { name: "Call specialist again" });
+    const settle = async (response: Response) => {
+      await act(async () => {
+        dials[dials.length - 1].resolve(response);
+      });
+    };
+
+    redial().focus();
+    fireEvent.click(redial());
+    const pending = screen.getByRole("button", { name: "Calling specialist…" });
+    expect(pending).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(pending);
+    expect(dials).toHaveLength(1);
+    expect(screen.getByText(/HO-TEST1234: Calling the specialist again/)).toBeInTheDocument();
+
+    await settle(json({ detail: "Handoff is no longer claimed." }, 409));
+    expect(screen.queryByText(/Calling the specialist again/)).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Handoff is no longer claimed.");
+    expect(redial()).toHaveFocus();
+
+    fireEvent.click(redial());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await settle(json(handoff));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /HO-TEST1234.*specialist could not be reached/i,
+    );
+
+    fireEvent.click(redial());
+    handoff = { ...CLAIMED_HANDOFF, dial_status: "specialist_dialing" };
+    await settle(json(handoff));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Call specialist again" })).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("The specialist phone has been called.");
+    expect(screen.getByRole("heading", { name: "Maya Lin" })).toHaveFocus();
+  });
+
+  it("reports a specialist call that fails later, and offers to ring again", async () => {
+    let handoff: HandoffRecord = { ...CLAIMED_HANDOFF, dial_status: "specialist_dialing" };
+    stubConsole((url) =>
+      url === "/api/ops/handoffs" ? json({ handoffs: [handoff] }) : undefined,
+    );
+    const { receive } = stubRelaySocket();
+    await openConsole(/handoff queue/i);
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent("The specialist phone has been called.");
+
+    handoff = CLAIMED_HANDOFF;
+    receive({ type: "handoff_updated", timestamp: "", payload: { ...handoff } });
+    await screen.findByRole("button", { name: "Call specialist again" });
+    expect(status).toBeInTheDocument();
+    expect(status).toHaveTextContent("The specialist could not be reached.");
+  });
+
+  it("offers to ring the specialist again only after a failed call", () => {
+    for (const dial_status of ["specialist_dialing", "manual_join_required"] as const) {
+      const { unmount } = render(
+        <HandoffDesk
+          handoffs={[{ ...CLAIMED_HANDOFF, dial_status }]}
+          busyId={null}
+          dialing={false}
+          onDial={vi.fn()}
+          onClaim={vi.fn()}
+          onResolve={vi.fn()}
+        />,
+      );
+      expect(screen.queryByRole("button", { name: /specialist again/i })).not.toBeInTheDocument();
+      unmount();
+    }
+  });
+
+  it("moves focus to the case title when the claimed or resolved button goes away", async () => {
+    let handoff = MOCK_HANDOFF;
+    stubConsole((url) => {
+      if (url === "/api/ops/handoffs") return json({ handoffs: [handoff] });
+      if (url.endsWith("/claim")) handoff = { ...CLAIMED_HANDOFF, dial_status: "manual_join_required" };
+      else if (url.endsWith("/resolve")) handoff = { ...handoff, status: "RESOLVED" };
+      else return undefined;
+      return json(handoff);
+    });
+    await openConsole(/handoff queue/i);
+    for (const name of [/claim handoff/i, /resolve escalation/i]) {
+      const button = screen.getByRole("button", { name });
+      button.focus();
+      await act(async () => {
+        fireEvent.click(button);
+      });
+      expect(button).not.toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Maya Lin" })).toHaveFocus();
+    }
+  });
+
+  it.each([
+    ["the call title when the button that asked goes away later", "later"],
+    ["the main region when that button is gone before the dialog closes", "first"],
+  ])("moves focus after a confirmed handoff to %s", async (_, buttonGoes) => {
+    let handedOff = false;
+    const detail = deferred<Response>();
+    const ended = () => json({ ...MOCK_CALL, status: "HANDOFF" });
+    stubConsole((url) => {
+      if (url.endsWith("/force-handoff")) {
+        handedOff = true;
+        return json({ call_sid: "CA_UI_1", handoff_triggered: true });
+      }
+      if (!handedOff || url !== "/api/ops/calls/CA_UI_1") return undefined;
+      return buttonGoes === "first" ? ended() : detail.promise;
+    });
+    await openConsole();
+    const force = await screen.findByRole("button", { name: /force handoff/i });
+    force.focus();
+    fireEvent.click(force);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Confirm Handoff" }));
+    });
+    await act(async () => {
+      detail.resolve(ended());
+    });
+    expect(force).not.toBeInTheDocument();
+    expect(
+      buttonGoes === "first"
+        ? screen.getByRole("main")
+        : screen.getByRole("heading", { name: "Maya Lin" }),
+    ).toHaveFocus();
+  });
+
+  it("keeps an action error through live events until it is dismissed or another action starts", async () => {
+    let handoffReads = 0;
+    stubConsole((url) => {
+      if (url.endsWith("/claim")) return json({ detail: "Handoff was already claimed." }, 409);
+      if (url !== "/api/ops/handoffs") return undefined;
+      handoffReads += 1;
+      return json({ handoffs: [MOCK_HANDOFF] });
+    });
+    const { receive } = stubRelaySocket();
+    await openConsole(/handoff queue/i);
+    const claim = async () => {
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /claim handoff/i }));
+      });
+    };
+    await claim();
+    const readsAfterClaim = handoffReads;
+    receive({ type: "turn_completed", timestamp: "", payload: { call_sid: "CA_UI_1" } });
+    await vi.waitFor(() => expect(handoffReads).toBeGreaterThan(readsAfterClaim));
+    await act(async () => {});
+    expect(screen.getByRole("alert")).toHaveTextContent("Handoff was already claimed.");
+
+    const dismiss = within(screen.getByRole("alert")).getByRole("button", { name: "Dismiss" });
+    dismiss.focus();
+    fireEvent.click(dismiss);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("main")).toHaveFocus();
+
+    await claim();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: /eval lab/i })[0]);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /run full eval suite/i }));
+    });
+    expect(screen.queryByText("Handoff was already claimed.")).not.toBeInTheDocument();
+  });
+
+  it("shows only calls that match the pressed roster filter, whatever order the answers arrive in", async () => {
+    const slowLive = deferred<Response>();
+    const closedCall = { ...SECOND_CALL, status: "CLOSED" };
+    stubConsole((url) => {
+      if (url === "/api/ops/calls?status_filter=LIVE") return slowLive.promise;
+      if (url === "/api/ops/calls?status_filter=CLOSED") return json({ calls: [closedCall] });
+      return undefined;
+    });
+    const { receive } = stubRelaySocket();
+    await openConsole();
+    const roster = within(screen.getByRole("complementary", { name: "Call roster" }));
+    const expectClosedCallsOnly = () => {
+      expect(roster.getByText("David Chen")).toBeInTheDocument();
+      expect(roster.queryByText("Maya Lin")).not.toBeInTheDocument();
+    };
+    receive({ type: "turn_completed", timestamp: "", payload: {} });
+    fireEvent.click(roster.getByRole("button", { name: "Live" }));
+    await act(async () => {
+      fireEvent.click(roster.getByRole("button", { name: "Closed" }));
+    });
+    await act(async () => {
+      slowLive.resolve(json({ calls: [MOCK_CALL] }));
+    });
+    expectClosedCallsOnly();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+    expectClosedCallsOnly();
+  });
+
+  it("keeps a claim on screen when a queue read that started before it answers late", async () => {
+    const early = deferred<Response>();
+    const reads: Array<Response | Promise<Response>> = [
+      json({ handoffs: [MOCK_HANDOFF] }),
+      early.promise,
+    ];
+    stubConsole((url) => {
+      if (url.endsWith("/claim")) return json({ ...CLAIMED_HANDOFF, dial_status: "specialist_dialing" });
+      return url === "/api/ops/handoffs" ? (reads.shift() ?? stalled()) : undefined;
+    });
+    const { receive } = stubRelaySocket();
+    await openConsole(/handoff queue/i);
+    receive({ type: "turn_completed", timestamp: "", payload: {} });
+    await vi.waitFor(() => expect(reads).toHaveLength(0));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /claim handoff/i }));
+    });
+    await act(async () => {
+      early.resolve(json({ handoffs: [MOCK_HANDOFF] }));
+    });
+    expect(screen.getByText("Claimed by Jordan Hayes")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /claim handoff/i })).not.toBeInTheDocument();
+  });
+
+  it("says that sign-out failed, and only announces a sign-out that happened", async () => {
+    let failing = true;
+    vi.stubGlobal("WebSocket", class {
+      close() {}
+    });
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) !== "/api/ops-auth") return json({ calls: [], handoffs: [], runs: [], scenarios: [] });
+      if (init?.method === "DELETE" && failing) throw new TypeError("Failed to fetch");
+      return json({ authenticated: init?.method !== "DELETE", auth_required: true });
+    });
+    await openConsole();
+    const signOut = async () => {
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+      });
+    };
+    await signOut();
+    expect(screen.getByRole("alert")).toHaveTextContent(/sign-out failed/i);
+    expect(screen.queryByText(/signed out/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Operator Sign-In" })).not.toBeInTheDocument();
+
+    failing = false;
+    await signOut();
+    expect(screen.getByRole("heading", { name: "Operator Sign-In" })).toBeInTheDocument();
+    expect(screen.getByText("Signed out of operator session.")).toBeInTheDocument();
+  });
+
+  it("describes a confirmation by its consequence as well as its request", () => {
+    render(
+      <ConfirmDialog
+        open
+        title="Drain this voice node?"
+        description="This node starts reporting not-ready at once."
+        consequence="New callers go to a specialist conference."
+        confirmLabel="Confirm"
+        onConfirm={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("alertdialog")).toHaveAccessibleDescription(
+      "This node starts reporting not-ready at once. New callers go to a specialist conference.",
+    );
   });
 });

@@ -142,7 +142,6 @@ export const LatencyWaterfall = memo(function LatencyWaterfall({
                     </div>
                     <div
                       data-testid="ttft-marker"
-                      aria-label={`Cumulative TTFT ${Math.round(latency.llm_ttft_ms)} ms`}
                       className="wf-marker pointer-events-none absolute top-0 bottom-0 w-0.5"
                       style={{ left: `${ttftLeft}%`, backgroundColor: "var(--text-primary)" }}
                       title={`Cumulative TTFT: ${latency.llm_ttft_ms} ms`}

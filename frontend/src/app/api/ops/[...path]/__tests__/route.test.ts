@@ -298,6 +298,28 @@ describe("Next.js /api/ops/[...path] auth proxy", () => {
     expect(fetchSpy.mock.calls[0][0]).toBe("http://backend:8000/api/system/twiml-preview");
   });
 
+  it("allowlists POST /api/ops/handoffs/{id}/dial and nothing deeper", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => new Response("{}", { status: 200 }));
+    const post = (segments: string[]) =>
+      POST(
+        new NextRequest(`http://localhost:3000/api/ops/${segments.join("/")}`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer console-bearer-token",
+            Origin: "http://localhost:3000",
+            Host: "localhost:3000",
+          },
+        }),
+        { params: Promise.resolve({ path: segments }) },
+      );
+    expect((await post(["handoffs", "HO-1", "dial"])).status).toBe(200);
+    expect(fetchSpy.mock.calls[0][0]).toBe("http://backend:8000/api/handoffs/HO-1/dial");
+    expect((await post(["handoffs", "HO-1", "dial", "x"])).status).toBe(403);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("handles empty NEXT_PUBLIC_API_URL fallback and keeps frontend/.env.example parity", () => {
     expect(resolveApiBase("")).toBe("http://127.0.0.1:8000");
     expect(resolveApiBase("   ")).toBe("http://127.0.0.1:8000");

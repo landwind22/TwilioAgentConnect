@@ -1,17 +1,18 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Lock, PhoneCall, WifiOff } from "lucide-react";
+import { Lock, PhoneCall, WifiOff } from "lucide-react";
 import { CallRoster } from "@/components/CallRoster";
 import { CallSimulator } from "@/components/CallSimulator";
 import { ContextInspector } from "@/components/ContextInspector";
 import { EvalLab } from "@/components/EvalLab";
 import { GuardrailStepper } from "@/components/GuardrailStepper";
-import { HandoffDesk } from "@/components/HandoffDesk";
+import { DIAL_STATUS_TEXT, HandoffDesk } from "@/components/HandoffDesk";
 import { LatencyWaterfall } from "@/components/LatencyWaterfall";
 import { OpsSlaBar } from "@/components/OpsSlaBar";
 import { TopBar, type ActiveTab } from "@/components/TopBar";
 import { TranscriptStream } from "@/components/TranscriptStream";
+import { AlertBanner } from "@/components/ui/AlertBanner";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { ShortcutsDialog } from "@/components/ui/ShortcutsDialog";
 import tokens from "@/design-system/tokens.json";
@@ -25,6 +26,8 @@ import type {
   OpsEvent,
   SystemStatus,
 } from "@/lib/types";
+
+type HandoffAction = "claim" | "dial" | "resolve";
 
 const TAB_ORDER: ActiveTab[] = ["ops", "handoffs", "simulator", "evals"];
 const LIGHT_CANVAS = tokens.primitive.color["slate-50"].$value.hex;
@@ -69,18 +72,25 @@ export default function CommandCenterPage() {
   const [confirmDrainOpen, setConfirmDrainOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [isOffline, setIsOffline] = useState(false);
-  const [busyHandoffId, setBusyHandoffId] = useState<string | null>(null);
+  const [busyHandoff, setBusyHandoff] = useState<{ id: string; action: HandoffAction } | null>(null);
+  const [simulatedCallSid, setSimulatedCallSid] = useState<string | null>(null);
   const [evalRunning, setEvalRunning] = useState(false);
   const [drainBusy, setDrainBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState("");
 
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirtyCallSidsRef = useRef<Set<string>>(new Set());
   const detailRequestSeqRef = useRef(0);
+  const refreshSeqRef = useRef(0);
+  const outdatedRefreshRef = useRef(0);
   const authEpochRef = useRef(0);
   const selectedCallRef = useRef<string | null>(null);
   selectedCallRef.current = selectedCallSid;
+  const statusFilterRef = useRef(statusFilter);
+  statusFilterRef.current = statusFilter;
   const prevConnectedRef = useRef<boolean | null>(null);
 
   const clearPendingWork = useCallback(() => {
@@ -142,13 +152,15 @@ export default function CommandCenterPage() {
           target.isContentEditable);
       if (inEditable) return;
 
-      if (event.key === "?" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      if (!event.altKey || event.ctrlKey || event.metaKey) return;
+
+      if (event.key === "/" || event.code === "Slash") {
         event.preventDefault();
-        setShortcutsOpen((prev) => !prev);
+        setShortcutsOpen(true);
         return;
       }
 
-      if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.shiftKey) return;
       const match = /^Digit([1-4])$/.exec(event.code);
       if (!match) return;
       const idx = Number(match[1]) - 1;
@@ -192,6 +204,8 @@ export default function CommandCenterPage() {
       setAuthState("required");
       setAuthError(message ?? "Operator session expired. Sign in to continue.");
       setError(null);
+      setCatalogError(null);
+      setActionError(null);
       setLoadingCalls(false);
       setLoadingDetail(false);
       setDetailError(null);
@@ -208,7 +222,7 @@ export default function CommandCenterPage() {
         handleAuthRequired();
         return;
       }
-      setError(err instanceof Error ? err.message : fallback);
+      setActionError(err instanceof Error ? err.message : fallback);
     },
     [handleAuthRequired],
   );
@@ -218,14 +232,16 @@ export default function CommandCenterPage() {
     setLoadingScenarios(true);
     try {
       const res = await api.listEvalScenarios();
-      if (epoch === authEpochRef.current) setScenarios(res.scenarios);
+      if (epoch !== authEpochRef.current) return;
+      setScenarios(res.scenarios);
+      setCatalogError(null);
     } catch (err) {
       if (epoch !== authEpochRef.current) return;
       if (err instanceof ApiError && err.status === 401) {
         handleAuthRequired();
         return;
       }
-      setError(
+      setCatalogError(
         err instanceof Error
           ? `Failed to load evaluation scenarios (${err.message}).`
           : "Failed to load evaluation scenarios.",
@@ -242,19 +258,27 @@ export default function CommandCenterPage() {
 
   const refreshAll = useCallback(async (): Promise<boolean> => {
     const epoch = authEpochRef.current;
+    const seq = ++refreshSeqRef.current;
+    const filter = statusFilterRef.current;
+    const isStale = () =>
+      epoch !== authEpochRef.current ||
+      seq <= outdatedRefreshRef.current ||
+      filter !== statusFilterRef.current;
     try {
       const [sys, callRes, hoRes, runRes] = await Promise.all([
         api.getStatus(),
-        api.listCalls(statusFilter),
+        api.listCalls(filter),
         api.listHandoffs(),
         api.listEvalRuns(),
       ]);
-      if (epoch !== authEpochRef.current) return false;
+      if (isStale()) return false;
+      outdatedRefreshRef.current = seq;
       setStatus(sys);
       setCalls(callRes.calls);
       setHandoffs(hoRes.handoffs);
       setEvalRuns(runRes.runs);
       setError(null);
+      setLoadingCalls(false);
       if (!selectedCallRef.current && callRes.calls.length > 0) {
         setSelectedCallSid(callRes.calls[0].call_sid);
       }
@@ -265,18 +289,16 @@ export default function CommandCenterPage() {
         handleAuthRequired();
         return false;
       }
+      if (isStale()) return false;
       setError(
         err instanceof Error
           ? `Backend unreachable (${err.message}). Start uvicorn on port 8000.`
           : "Backend unreachable.",
       );
+      setLoadingCalls(false);
       return false;
-    } finally {
-      if (epoch === authEpochRef.current) {
-        setLoadingCalls(false);
-      }
     }
-  }, [handleAuthRequired, statusFilter]);
+  }, [handleAuthRequired]);
 
   const refreshCallDetail = useCallback(
     async (callSid: string | null): Promise<boolean> => {
@@ -331,7 +353,7 @@ export default function CommandCenterPage() {
   useEffect(() => {
     if (authState !== "authenticated") return;
     void refreshAll();
-  }, [authState, refreshAll]);
+  }, [authState, refreshAll, statusFilter]);
 
   useEffect(() => {
     if (authState !== "authenticated") return;
@@ -390,18 +412,14 @@ export default function CommandCenterPage() {
 
   const executeForceHandoff = useCallback(
     async (callSid: string) => {
+      setActionError(null);
       setForcingHandoff(true);
       try {
         await api.forceHandoff(callSid);
         setAnnouncement(`Warm handoff requested for ${callSid}.`);
       } catch (err) {
-        const reportFailure = () => handleActionError(err, "Failed to force handoff.");
-        reportFailure();
-        if (err instanceof ApiError && err.status === 404) {
-          void refreshCallDetail(callSid);
-          void refreshAll().then(reportFailure);
-        }
-        return;
+        handleActionError(err, "Failed to force handoff.");
+        if (!(err instanceof ApiError && err.status === 404)) return;
       } finally {
         setForcingHandoff(false);
         setPendingHandoffSid(null);
@@ -416,45 +434,68 @@ export default function CommandCenterPage() {
     setPendingHandoffSid(callSid);
   }, []);
 
-  const handleClaimHandoff = useCallback(
-    async (handoffId: string, supervisorName: string) => {
-      setBusyHandoffId(handoffId);
+  const runHandoffAction = useCallback(
+    async (
+      id: string,
+      action: HandoffAction,
+      request: () => Promise<HandoffRecord>,
+      outcome = "",
+    ) => {
+      setActionError(null);
+      setBusyHandoff({ id, action });
       try {
-        const claimed = await api.claimHandoff(handoffId, supervisorName);
+        const updated = await request();
+        outdatedRefreshRef.current = refreshSeqRef.current;
         setHandoffs((prev) =>
-          prev.map((item) => (item.handoff_id === handoffId ? { ...item, ...claimed } : item)),
+          prev.map((item) => (item.handoff_id === id ? { ...item, ...updated } : item)),
         );
-        setAnnouncement(`Handoff ${handoffId} claimed by ${supervisorName}.`);
-        await refreshAll();
-        if (claimed.dial_status === "specialist_dial_failed") {
-          setError("The specialist phone could not be called. Join the conference yourself.");
+        setAnnouncement(outcome);
+        if (updated.status === "CLAIMED" && updated.dial_status === "specialist_dial_failed") {
+          setActionError(`Handoff ${id}: ${DIAL_STATUS_TEXT.specialist_dial_failed}`);
         }
       } catch (err) {
-        handleActionError(err, "Failed to claim handoff.");
+        setAnnouncement("");
+        handleActionError(err, `Failed to ${action} handoff.`);
       } finally {
-        setBusyHandoffId(null);
+        setBusyHandoff((current) => (current?.id === id ? null : current));
       }
+      void refreshAll();
     },
     [handleActionError, refreshAll],
+  );
+
+  const handleClaimHandoff = useCallback(
+    (id: string, supervisorName: string) =>
+      runHandoffAction(
+        id,
+        "claim",
+        () => api.claimHandoff(id, supervisorName),
+        `Handoff ${id} claimed by ${supervisorName}.`,
+      ),
+    [runHandoffAction],
+  );
+
+  const handleDialSpecialist = useCallback(
+    (id: string) => {
+      setAnnouncement(`Handoff ${id}: Calling the specialist again.`);
+      return runHandoffAction(id, "dial", () => api.dialSpecialist(id));
+    },
+    [runHandoffAction],
   );
 
   const handleResolveHandoff = useCallback(
-    async (handoffId: string) => {
-      setBusyHandoffId(handoffId);
-      try {
-        await api.resolveHandoff(handoffId);
-        setAnnouncement(`Handoff ${handoffId} resolved.`);
-        await refreshAll();
-      } catch (err) {
-        handleActionError(err, "Failed to resolve handoff.");
-      } finally {
-        setBusyHandoffId(null);
-      }
-    },
-    [handleActionError, refreshAll],
+    (id: string) =>
+      runHandoffAction(
+        id,
+        "resolve",
+        () => api.resolveHandoff(id),
+        `Handoff ${id} resolved.`,
+      ),
+    [runHandoffAction],
   );
 
   const handleRunEvalSuite = useCallback(async () => {
+    setActionError(null);
     setEvalRunning(true);
     setAnnouncement("Running evaluation suite.");
     try {
@@ -473,6 +514,7 @@ export default function CommandCenterPage() {
 
   const executeSetDrain = useCallback(
     async (nextDrain: boolean) => {
+      setActionError(null);
       setDrainBusy(true);
       try {
         const res = await api.setDrain(nextDrain);
@@ -519,6 +561,7 @@ export default function CommandCenterPage() {
 
   const handleSimulatorCallStarted = useCallback(
     (sid: string) => {
+      setSimulatedCallSid(sid);
       setSelectedCallSid(sid);
       void refreshAll();
     },
@@ -553,12 +596,14 @@ export default function CommandCenterPage() {
   };
 
   const handleSignOut = useCallback(async () => {
-    clearPendingWork();
+    setActionError(null);
     try {
       await api.signOutOps();
     } catch {
-      setError(null);
+      setActionError("Sign-out failed. This operator session may still be open. Try again.");
+      return;
     }
+    clearPendingWork();
     setStatus(null);
     setCalls([]);
     setSelectedCallSid(null);
@@ -571,6 +616,7 @@ export default function CommandCenterPage() {
     setAuthToken("");
     setAuthError(null);
     setError(null);
+    setCatalogError(null);
     setPendingHandoffSid(null);
     setConfirmDrainOpen(false);
     setShortcutsOpen(false);
@@ -583,6 +629,10 @@ export default function CommandCenterPage() {
     ? calls.find((c) => c.call_sid === pendingHandoffSid) ??
       (selectedDetail?.call_sid === pendingHandoffSid ? selectedDetail : null)
     : null;
+  const simulatedCallerVerified = [selectedDetail, ...calls].some(
+    (call) => call?.call_sid === simulatedCallSid && call.guardrail.identity_verified,
+  );
+  const loadError = error ?? catalogError;
   const isSwitchingCall = Boolean(
     selectedDetail && selectedCallSid && selectedDetail.call_sid !== selectedCallSid,
   );
@@ -622,31 +672,23 @@ export default function CommandCenterPage() {
         </div>
       )}
 
-      {error && authState === "authenticated" && (
-        <div
-          role="alert"
-          className="ops-no-print flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-[12px]"
-          style={{
-            backgroundColor: "var(--danger-tint)",
-            borderColor: "var(--danger-border)",
-            color: "var(--danger)",
+      {loadError && authState === "authenticated" && (
+        <AlertBanner
+          message={loadError}
+          actionLabel="Retry"
+          onAction={() => {
+            void refreshAll();
+            void loadScenarios();
           }}
-        >
-          <span className="inline-flex items-center gap-1.5 font-medium">
-            <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.6} aria-hidden="true" />
-            {error}
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              void refreshAll();
-              void loadScenarios();
-            }}
-            className="ops-transition ops-touch-target ops-btn-danger rounded-[5px] px-2.5 py-1 text-[11px] font-medium"
-          >
-            Retry
-          </button>
-        </div>
+        />
+      )}
+
+      {actionError && authState === "authenticated" && (
+        <AlertBanner
+          message={actionError}
+          actionLabel="Dismiss"
+          onAction={() => setActionError(null)}
+        />
       )}
 
       {authState === "checking" ? (
@@ -854,8 +896,10 @@ export default function CommandCenterPage() {
           {activeTab === "handoffs" && (
             <HandoffDesk
               handoffs={handoffs}
-              busyId={busyHandoffId}
+              busyId={busyHandoff?.id ?? null}
+              dialing={busyHandoff?.action === "dial"}
               onClaim={handleClaimHandoff}
+              onDial={handleDialSpecialist}
               onResolve={handleResolveHandoff}
             />
           )}
@@ -866,7 +910,10 @@ export default function CommandCenterPage() {
             hidden={activeTab !== "simulator"}
             className={activeTab === "simulator" ? "flex min-h-0 flex-1 flex-col" : undefined}
           >
-            <CallSimulator onCallStarted={handleSimulatorCallStarted} />
+            <CallSimulator
+              onCallStarted={handleSimulatorCallStarted}
+              identityVerified={simulatedCallerVerified}
+            />
           </main>
 
           {activeTab === "evals" && (

@@ -17,7 +17,7 @@ const SHORTCUTS = [
   { keys: "Alt + 3", action: "Switch to Call Simulator" },
   { keys: "Alt + 4", action: "Switch to Eval Lab" },
   { keys: "← / → / Home / End", action: "Navigate Context Inspector tabs" },
-  { keys: "?", action: "Open keyboard shortcuts & runtime info" },
+  { keys: "Alt + /", action: "Open keyboard shortcuts & runtime info" },
   { keys: "Esc", action: "Close active dialog" },
 ];
 

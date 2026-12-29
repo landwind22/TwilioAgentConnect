@@ -3,6 +3,7 @@
 import { memo } from "react";
 import { AlertTriangle, CheckCircle2, CircleDot, Lock, PhoneForwarded, ShieldAlert } from "lucide-react";
 import { Badge } from "@/components/ui/Badge";
+import { returnFocusTo } from "@/lib/focus";
 import type { CallDetail } from "@/lib/types";
 
 interface GuardrailStepperProps {
@@ -11,6 +12,9 @@ interface GuardrailStepperProps {
   disabled?: boolean;
   onForceHandoff: (callSid: string) => void;
 }
+
+const CALL_TITLE_ID = "selected-call-title";
+const returnFocusToTitle = returnFocusTo(CALL_TITLE_ID);
 
 const STAGES: Array<{ id: string; label: string }> = [
   { id: "disclosure", label: "Disclosure" },
@@ -47,7 +51,7 @@ export const GuardrailStepper = memo(function GuardrailStepper({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-[16px] font-semibold tracking-tight">
+            <h1 id={CALL_TITLE_ID} tabIndex={-1} className="text-[16px] font-semibold tracking-tight">
               {call.customer_name ?? "Unidentified Caller"}
             </h1>
             <Badge tone="neutral" mono>
@@ -80,6 +84,7 @@ export const GuardrailStepper = memo(function GuardrailStepper({
 
           {call.status === "LIVE" && (
             <button
+              ref={returnFocusToTitle}
               type="button"
               disabled={forcingHandoff || disabled}
               onClick={() => onForceHandoff(call.call_sid)}

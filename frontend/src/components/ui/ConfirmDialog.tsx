@@ -31,6 +31,7 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const titleId = useId();
   const descId = useId();
+  const consequenceId = useId();
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
 
   return (
@@ -38,7 +39,7 @@ export function ConfirmDialog({
       open={open}
       role="alertdialog"
       labelledBy={titleId}
-      describedBy={descId}
+      describedBy={consequence ? `${descId} ${consequenceId}` : descId}
       busy={busy}
       initialFocusRef={cancelBtnRef}
       onClose={onCancel}
@@ -67,6 +68,7 @@ export function ConfirmDialog({
             </p>
             {consequence && (
               <p
+                id={consequenceId}
                 className={`ops-alert rounded-[6px] ${
                   tone === "danger" ? "ops-alert-danger" : "ops-alert-accent"
                 }`}

@@ -1,23 +1,29 @@
 "use client";
 
 import { memo, useState } from "react";
-import { Check, CheckCircle2, Copy, ShieldAlert, UserCheck } from "lucide-react";
+import { Check, CheckCircle2, Copy, PhoneForwarded, ShieldAlert, UserCheck } from "lucide-react";
 import { Badge, type BadgeTone } from "@/components/ui/Badge";
+import { returnFocusTo } from "@/lib/focus";
 import { useClipboardFeedback } from "@/lib/useClipboardFeedback";
 import type { HandoffRecord } from "@/lib/types";
 
 interface HandoffDeskProps {
   handoffs: HandoffRecord[];
   busyId: string | null;
+  dialing: boolean;
   onClaim: (handoffId: string, supervisorName: string) => void;
+  onDial: (handoffId: string) => void;
   onResolve: (handoffId: string) => void;
 }
 
-const DIAL_STATUS_TEXT: Record<NonNullable<HandoffRecord["dial_status"]>, string> = {
+const CASE_TITLE_ID = "handoff-case-title";
+const returnFocusToCaseTitle = returnFocusTo(CASE_TITLE_ID);
+
+export const DIAL_STATUS_TEXT: Record<NonNullable<HandoffRecord["dial_status"]>, string> = {
   manual_join_required: "Join this conference yourself. No specialist phone is configured.",
   specialist_dial_configured: "The specialist phone is called when a handoff is claimed.",
-  specialist_dialing: "Calling the specialist phone now.",
-  specialist_dial_failed: "The specialist phone could not be called. Join this conference yourself.",
+  specialist_dialing: "The specialist phone has been called.",
+  specialist_dial_failed: "The specialist could not be reached. Join this conference yourself.",
 };
 
 function statusTone(status: HandoffRecord["status"]): BadgeTone {
@@ -29,12 +35,16 @@ function statusTone(status: HandoffRecord["status"]): BadgeTone {
 export const HandoffDesk = memo(function HandoffDesk({
   handoffs,
   busyId,
+  dialing,
   onClaim,
+  onDial,
   onResolve,
 }: HandoffDeskProps) {
   const [selectedId, setSelectedId] = useState<string | null>(handoffs[0]?.handoff_id ?? null);
   const [supervisorName, setSupervisorName] = useState("Jordan Hayes");
   const active = handoffs.find((h) => h.handoff_id === selectedId) ?? handoffs[0] ?? null;
+  if (active && active.handoff_id !== selectedId) setSelectedId(active.handoff_id);
+  const busy = active !== null && busyId === active.handoff_id;
   const activeRoom =
     active?.status === "CLAIMED"
       ? active.conference_room ?? `aegis-handoff-${active.handoff_id}`
@@ -134,7 +144,11 @@ export const HandoffDesk = memo(function HandoffDesk({
             <div className="ops-card flex flex-wrap items-start justify-between gap-4 p-4">
               <div className="space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-[18px] font-semibold tracking-tight">
+                  <h2
+                    id={CASE_TITLE_ID}
+                    tabIndex={-1}
+                    className="text-[18px] font-semibold tracking-tight"
+                  >
                     {active.packet.customer_name}
                   </h2>
                   <Badge tone={statusTone(active.status)} className="px-2 py-0.5">
@@ -181,9 +195,28 @@ export const HandoffDesk = memo(function HandoffDesk({
                       </button>
                     </div>
                     {active.dial_status && (
-                      <p className="text-[12px]" style={{ color: "var(--text-secondary)" }}>
+                      <p
+                        key={active.handoff_id}
+                        role="status"
+                        className="text-[12px]"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
                         {DIAL_STATUS_TEXT[active.dial_status]}
                       </p>
+                    )}
+                    {active.dial_status === "specialist_dial_failed" && (
+                      <button
+                        ref={returnFocusToCaseTitle}
+                        type="button"
+                        aria-disabled={busy}
+                        onClick={() => {
+                          if (!busy) onDial(active.handoff_id);
+                        }}
+                        className="ops-transition ops-touch-target ops-btn-secondary ops-no-print inline-flex min-h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+                      >
+                        <PhoneForwarded className="h-4 w-4" strokeWidth={1.6} aria-hidden="true" />
+                        {busy && dialing ? "Calling specialist…" : "Call specialist again"}
+                      </button>
                     )}
                     {copyError && (
                       <div role="alert" className="ops-alert ops-alert-danger rounded-[6px]">
@@ -201,6 +234,7 @@ export const HandoffDesk = memo(function HandoffDesk({
                       Supervisor name
                     </label>
                     <input
+                      ref={returnFocusToCaseTitle}
                       id="supervisor-name-input"
                       type="text"
                       value={supervisorName}
@@ -208,12 +242,13 @@ export const HandoffDesk = memo(function HandoffDesk({
                       className="ops-input ops-touch-target min-h-9 rounded-[6px] px-2.5 py-1.5"
                     />
                     <button
+                      ref={returnFocusToCaseTitle}
                       type="button"
-                      disabled={busyId === active.handoff_id}
-                      onClick={() =>
-                        onClaim(active.handoff_id, supervisorName.trim() || "On-Duty Lead")
-                      }
-                      className="ops-transition ops-touch-target ops-btn-primary inline-flex min-h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium disabled:opacity-50"
+                      aria-disabled={busy}
+                      onClick={() => {
+                        if (!busy) onClaim(active.handoff_id, supervisorName.trim() || "On-Duty Lead");
+                      }}
+                      className="ops-transition ops-touch-target ops-btn-primary inline-flex min-h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                     >
                       <UserCheck className="h-4 w-4" strokeWidth={1.6} aria-hidden="true" />
                       Claim Handoff
@@ -222,10 +257,13 @@ export const HandoffDesk = memo(function HandoffDesk({
                 )}
                 {active.status !== "RESOLVED" && (
                   <button
+                    ref={returnFocusToCaseTitle}
                     type="button"
-                    disabled={busyId === active.handoff_id}
-                    onClick={() => onResolve(active.handoff_id)}
-                    className="ops-transition ops-touch-target ops-btn-secondary inline-flex min-h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium disabled:opacity-50"
+                    aria-disabled={busy}
+                    onClick={() => {
+                      if (!busy) onResolve(active.handoff_id);
+                    }}
+                    className="ops-transition ops-touch-target ops-btn-secondary inline-flex min-h-9 items-center gap-1.5 rounded-[6px] px-3 text-[13px] font-medium aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                   >
                     <CheckCircle2 className="h-4 w-4" strokeWidth={1.6} aria-hidden="true" />
                     Resolve Escalation

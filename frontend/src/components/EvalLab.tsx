@@ -3,6 +3,7 @@
 import { Fragment, memo, useEffect, useRef, useState } from "react";
 import { CheckCircle2, ChevronDown, ChevronRight, Play, XCircle } from "lucide-react";
 import { Badge } from "@/components/ui/Badge";
+import { returnFocusToMain } from "@/lib/focus";
 import type { EvalRunReport, EvalScenarioMeta, EvalScenarioResult } from "@/lib/types";
 
 interface EvalLabProps {
@@ -203,6 +204,7 @@ export const EvalLab = memo(function EvalLab({
             <p>No golden evaluation scenarios loaded. Confirm backend availability and retry.</p>
             {onRetryScenarios && (
               <button
+                ref={returnFocusToMain}
                 type="button"
                 onClick={onRetryScenarios}
                 className="ops-transition ops-touch-target ops-btn-secondary rounded-[6px] px-3 py-1.5 text-[13px] font-medium"
