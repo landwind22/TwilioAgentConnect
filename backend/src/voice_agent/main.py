@@ -22,6 +22,7 @@ from structlog.typing import EventDict, Processor, WrappedLogger
 
 from voice_agent.api.routes import router as api_router
 from voice_agent.config import Settings
+from voice_agent.dial_status import DIAL_FAILED, UNANSWERED_CALL_STATUSES
 from voice_agent.handoff.manager import HandoffManager, conference_room
 from voice_agent.llm.provider import create_llm_provider
 from voice_agent.memory.conversation_memory import create_memory_client
@@ -43,12 +44,7 @@ from voice_agent.runtime.lifecycle import CallLifecycle
 from voice_agent.runtime.orchestrator import TurnOrchestrator
 from voice_agent.security.redaction import PIIRedactor
 from voice_agent.security.twilio_auth import verify_twilio_request, verify_twilio_websocket
-from voice_agent.services.specialist_dial import (
-    DIAL_FAILED,
-    DIALING,
-    UNANSWERED_CALL_STATUSES,
-    SpecialistDialer,
-)
+from voice_agent.services.specialist_dial import SpecialistDialer
 from voice_agent.services.twilio_trust import CallerTrustService
 from voice_agent.stores.durable import create_durable_store
 from voice_agent.stores.hot_state import create_hot_state_store
@@ -367,7 +363,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Twilio posts here once the call to the specialist is over."""
         await verify_twilio_request(request, request.app.state.settings)
         if _form_text(await request.form(), "CallStatus") in UNANSWERED_CALL_STATUSES:
-            handoff = await app.state.durable.settle_handoff_dial(handoff_id, DIALING, DIAL_FAILED)
+            handoff = await app.state.durable.settle_handoff_dial(handoff_id, DIAL_FAILED)
             if handoff is not None:
                 await app.state.ops_bus.publish(
                     "handoff_updated", {**handoff, "conference_room": conference_room(handoff_id)}
@@ -447,7 +443,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             send_fn=_send_message,
         )
 
-        registered_sid: str | None = f"pending:{uuid.uuid4().hex[:8]}"
+        registered_sid = f"pending:{uuid.uuid4().hex[:8]}"
         setup_in_progress = False
         setup_done = asyncio.Event()
         pending_drain_reason: str | None = None
@@ -497,23 +493,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if isinstance(event, SetupEvent):
                     if pending_drain_reason is not None or closing:
                         break
-                    prev_sid = registered_sid
                     setup_done.clear()
                     setup_in_progress = True
+                    state.drain.register(event.call_sid, registered_handler)
+                    if registered_sid != event.call_sid:
+                        state.drain.unregister(registered_sid, registered_handler)
+                    registered_sid = event.call_sid
                     try:
                         await orchestrator.handle_setup(event)
                     finally:
                         setup_in_progress = False
                         setup_done.set()
-                    if not closing and not orchestrator.is_closed:
-                        state.drain.register(event.call_sid, registered_handler)
-                        if prev_sid and prev_sid != event.call_sid:
-                            state.drain.unregister(prev_sid, registered_handler)
-                        registered_sid = event.call_sid
-                        if state.drain.is_draining or pending_drain_reason is not None:
-                            await orchestrator.trigger_warm_handoff(
-                                pending_drain_reason or "drain_deadline"
-                            )
+                    if not closing and (
+                        state.drain.is_draining or pending_drain_reason is not None
+                    ):
+                        await orchestrator.trigger_warm_handoff(
+                            pending_drain_reason or "drain_deadline"
+                        )
                 elif isinstance(event, PromptEvent):
                     await orchestrator.handle_prompt(event)
                 elif isinstance(event, InterruptEvent):
@@ -544,8 +540,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await orchestrator.trigger_warm_handoff("runtime_error", urgency="HIGH")
         finally:
             closing = True
-            if registered_sid:
-                state.drain.unregister(registered_sid, registered_handler)
+            state.drain.unregister(registered_sid, registered_handler)
             await orchestrator.close(terminal=not may_reconnect)
 
     return app

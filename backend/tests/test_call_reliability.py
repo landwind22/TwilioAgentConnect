@@ -5,7 +5,8 @@ import re
 import sqlite3
 import time
 from collections.abc import AsyncIterator
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +19,7 @@ from starlette.testclient import WebSocketTestSession
 from starlette.websockets import WebSocketDisconnect
 from twilio.request_validator import RequestValidator
 
+from voice_agent import dial_status
 from voice_agent.config import isolated_mock_settings
 from voice_agent.evals.runner import receive_turn_frames
 from voice_agent.llm.provider import (
@@ -31,6 +33,7 @@ from voice_agent.main import create_app
 from voice_agent.services.twilio_trust import CallerTrustService
 from voice_agent.speech import DID_NOT_CATCH
 from voice_agent.stores.durable import SQLiteDurableStore
+from voice_agent.stores.hot_state import InMemoryHotStateStore
 
 RELAY = "/ws/conversation-relay"
 MAYA = "+15550100100"
@@ -439,6 +442,40 @@ def test_socket_that_dies_during_setup_cannot_take_the_call_back() -> None:
         dead.__exit__(None, None, None)
         _, end = _say(live, "let me talk to a human")
     assert _briefing(end)["verification_status"] == "VERIFIED"
+
+
+def test_operator_can_transfer_a_call_that_is_still_being_set_up() -> None:
+    app = _app()
+    with TestClient(app) as client, ThreadPoolExecutor() as operator:
+        assess_caller = app.state.trust.assess_caller
+        lookup_started, transfer_requested = asyncio.Event(), asyncio.Event()
+
+        async def _slow_lookup(*args: Any) -> Any:
+            lookup_started.set()
+            await transfer_requested.wait()
+            return await assess_caller(*args)
+
+        app.state.trust.assess_caller = _slow_lookup
+        with client.websocket_connect(RELAY) as ws:
+            ws.send_json(
+                {
+                    "type": "setup",
+                    "sessionId": "VX_EARLY",
+                    "callSid": "CA_EARLY",
+                    "from": MAYA,
+                    "to": "+18005550199",
+                }
+            )
+            _wait_until(lookup_started.is_set)
+            transfer = operator.submit(client.post, "/api/calls/CA_EARLY/force-handoff")
+            time.sleep(0.1)
+            assert client.portal is not None
+            client.portal.call(transfer_requested.set)
+            assert transfer.result(timeout=5).status_code == 200
+            frames = [ws.receive_json()]
+            while frames[-1]["type"] != "end":
+                frames.append(ws.receive_json())
+    assert _briefing(frames[-1])["reason_code"] == "supervisor_takeover"
 
 
 def test_transfer_joins_a_handoff_that_was_queued_after_setup() -> None:
@@ -972,6 +1009,78 @@ async def test_demo_model_understands_the_opposite_request_and_local_amounts(
         assert calls[0].tool_args["amount_usd"] == amount
 
 
+def test_dial_cut_off_by_a_restart_can_be_repeated(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = _app()
+    with TestClient(app) as client:
+        client.post("/webhooks/handoff", data={"CallSid": "CA_CUT", "SessionStatus": "failed"})
+
+        async def _cancelled(_: str) -> str:
+            raise asyncio.CancelledError
+
+        async def _answered(_: str) -> str:
+            return "specialist_dialing"
+
+        app.state.specialist_dialer.dial = _cancelled
+        with suppress(BaseException):
+            client.post("/api/handoffs/CA_CUT/claim", json={"supervisor_name": "Ada"})
+        app.state.specialist_dialer.dial = _answered
+        too_early = client.post("/api/handoffs/CA_CUT/dial")
+        (during,) = client.get("/api/handoffs").json()["handoffs"]
+        monkeypatch.setattr(dial_status, "DIAL_RESERVATION_SECONDS", -1)
+        (abandoned,) = client.get("/api/handoffs").json()["handoffs"]
+        redial = client.post("/api/handoffs/CA_CUT/dial")
+    assert (too_early.status_code, during["dial_status"]) == (409, "specialist_dialing")
+    assert abandoned["dial_status"] == "specialist_dial_failed"
+    assert (redial.status_code, redial.json()["dial_status"]) == (200, "specialist_dialing")
+
+
+def test_claim_reports_a_handoff_that_someone_else_resolved_meanwhile() -> None:
+    app = _app()
+    with TestClient(app) as client:
+        client.post("/webhooks/handoff", data={"CallSid": "CA_GONE", "SessionStatus": "failed"})
+        reserve = app.state.durable.reserve_handoff_dial
+
+        async def _resolved_first(handoff_id: str) -> bool:
+            await app.state.durable.update_handoff_status(handoff_id, status="RESOLVED")
+            return bool(await reserve(handoff_id))
+
+        app.state.durable.reserve_handoff_dial = _resolved_first
+        claimed = client.post("/api/handoffs/CA_GONE/claim", json={"supervisor_name": "Ada"}).json()
+    assert claimed["status"] == "RESOLVED"
+    assert claimed["dial_status"] != "specialist_dialing"
+
+
+def test_hung_session_store_does_not_close_a_call_that_may_have_moved() -> None:
+    app = _app()
+    with TestClient(app) as client:
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_MOVED")
+            gave_up = asyncio.Event()
+
+            async def _hang(_: str) -> None:
+                try:
+                    await asyncio.sleep(30)
+                finally:
+                    gave_up.set()
+
+            get_session, app.state.hot_state.get_session = app.state.hot_state.get_session, _hang
+            ws.close(code=1000)
+            _wait_until(gave_up.is_set)
+            time.sleep(0.2)
+        app.state.hot_state.get_session = get_session
+        assert client.portal is not None
+        assert client.portal.call(get_session, "CA_MOVED") is not None
+        assert client.get("/api/calls/CA_MOVED").json()["status"] == "LIVE"
+
+
+async def test_claimed_session_refuses_saves_from_the_connection_it_replaced() -> None:
+    store = InMemoryHotStateStore()
+    assert await store.save_session("CA_OWN", {"owner": "old", "verified": True})
+    assert await store.claim_session("CA_OWN", "new", 60) == {"owner": "old", "verified": True}
+    assert not await store.save_session("CA_OWN", {"owner": "old", "verified": False})
+    assert await store.get_session("CA_OWN") == {"owner": "new", "verified": True}
+
+
 def test_unclaimed_handoff_cannot_ring_the_specialist() -> None:
     with TestClient(_app()) as client:
         client.post("/webhooks/handoff", data={"CallSid": "CA_WAIT", "SessionStatus": "failed"})
@@ -1016,7 +1125,7 @@ async def test_database_from_an_earlier_release_is_upgraded_in_place(tmp_path: P
     store = SQLiteDurableStore(str(path))
     await store.init_schema()
     assert await store.list_handoffs() == []
-    assert await store.reserve_handoff_dial("missing", "specialist_dialing") is None
+    assert not await store.reserve_handoff_dial("missing")
     await store.close()
 
 

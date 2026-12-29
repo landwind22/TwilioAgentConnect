@@ -308,20 +308,16 @@ class TurnOrchestrator:
                 "active_language": self._active_language,
             },
             ttl_seconds=ttl_seconds,
-            take_over=False,
         )
 
     async def _claim_session(self) -> dict[str, Any] | None:
-        held = await self._hot_state.get_session(self.call_sid)
-        await self._hot_state.save_session(
-            self.call_sid,
-            {**(held or {"status": "SETUP"}), "owner": self._connection_id},
-            ttl_seconds=self._settings.session_ttl_seconds,
+        held = await self._hot_state.claim_session(
+            self.call_sid, self._connection_id, self._settings.session_ttl_seconds
         )
         self._owns_session = True
         return held
 
-    async def _is_superseded(self) -> bool:
+    async def _is_superseded(self, *, if_unknown: bool) -> bool:
         """Twilio may reconnect a call before this connection notices that its own socket is dead."""
         if not self._owns_session:
             return False
@@ -333,7 +329,7 @@ class TurnOrchestrator:
             logger.error(
                 "session_store_unavailable", call_sid=self.call_sid, error_type=type(exc).__name__
             )
-            return False
+            return if_unknown
         return held is not None and held.get("owner") != self._connection_id
 
     async def _persist_call_state(self, *, ended: bool = False) -> None:
@@ -1130,7 +1126,7 @@ class TurnOrchestrator:
         self._handoff_in_progress = True
         self._handoff_done = asyncio.Event()
         try:
-            if await self._is_superseded():
+            if await self._is_superseded(if_unknown=False):
                 return False
             await self.cancel_active_turn()
             await self._settle_writes()
@@ -1219,7 +1215,7 @@ class TurnOrchestrator:
         try:
             if not terminal and self._status == "LIVE":
                 await self._save_session(RECONNECT_WINDOW_SECONDS)
-            elif not await self._is_superseded():
+            elif not await self._is_superseded(if_unknown=True):
                 if not self._handoff_sent:
                     self.guardrails.close()
                     self._status = "CLOSED"

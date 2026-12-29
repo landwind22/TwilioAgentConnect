@@ -2,15 +2,10 @@ import httpx
 import structlog
 
 from voice_agent.config import Settings
+from voice_agent.dial_status import DIAL_FAILED, DIALING, DIALS_ON_CLAIM, MANUAL_JOIN
 from voice_agent.handoff.manager import conference_room
 
 logger = structlog.get_logger(__name__)
-
-MANUAL_JOIN = "manual_join_required"
-DIALS_ON_CLAIM = "specialist_dial_configured"
-DIALING = "specialist_dialing"
-DIAL_FAILED = "specialist_dial_failed"
-UNANSWERED_CALL_STATUSES = frozenset({"busy", "no-answer", "failed", "canceled"})
 
 
 class SpecialistDialer:

@@ -11,6 +11,7 @@ from typing import Any, Protocol
 import aiosqlite
 import asyncpg
 
+from voice_agent.dial_status import DIAL_RESERVED, DIALING, dial_reservation_cutoff
 from voice_agent.security.credentials import hash_secret
 from voice_agent.security.redaction import PIIRedactor
 
@@ -514,13 +515,11 @@ class DurableStore(Protocol):
         allowed_from_statuses: tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None: ...
 
-    async def reserve_handoff_dial(
-        self, handoff_id: str, dialing: str
-    ) -> dict[str, Any] | None: ...
+    async def get_handoff(self, handoff_id: str) -> dict[str, Any] | None: ...
 
-    async def settle_handoff_dial(
-        self, handoff_id: str, dialing: str, outcome: str
-    ) -> dict[str, Any] | None: ...
+    async def reserve_handoff_dial(self, handoff_id: str) -> bool: ...
+
+    async def settle_handoff_dial(self, handoff_id: str, outcome: str) -> dict[str, Any] | None: ...
 
     async def get_open_handoff(self, call_sid: str) -> dict[str, Any] | None: ...
 
@@ -1060,29 +1059,40 @@ class SQLiteDurableStore:
         ).fetchone()
         return _map_handoff(row) if row is not None else None
 
-    async def reserve_handoff_dial(self, handoff_id: str, dialing: str) -> dict[str, Any] | None:
+    async def reserve_handoff_dial(self, handoff_id: str) -> bool:
+        conn = await self._get_conn()
+        cursor = await conn.execute(
+            """
+            UPDATE handoffs SET dial_status = ?, updated_at = ?
+            WHERE handoff_id = ? AND status = 'CLAIMED' AND (
+                dial_status IS NULL OR dial_status NOT IN (?, ?)
+                OR (dial_status = ? AND updated_at < ?)
+            )
+            """,
+            (
+                DIAL_RESERVED,
+                _utcnow_iso(),
+                handoff_id,
+                DIAL_RESERVED,
+                DIALING,
+                DIAL_RESERVED,
+                dial_reservation_cutoff(),
+            ),
+        )
+        await conn.commit()
+        return cursor.rowcount > 0
+
+    async def settle_handoff_dial(self, handoff_id: str, outcome: str) -> dict[str, Any] | None:
         conn = await self._get_conn()
         cursor = await conn.execute(
             "UPDATE handoffs SET dial_status = ?, updated_at = ? "
-            "WHERE handoff_id = ? AND status = 'CLAIMED' AND dial_status IS NOT ?",
-            (dialing, _utcnow_iso(), handoff_id, dialing),
+            "WHERE handoff_id = ? AND dial_status IN (?, ?)",
+            (outcome, _utcnow_iso(), handoff_id, DIAL_RESERVED, DIALING),
         )
         await conn.commit()
-        return await self._get_handoff(handoff_id) if cursor.rowcount else None
+        return await self.get_handoff(handoff_id) if cursor.rowcount else None
 
-    async def settle_handoff_dial(
-        self, handoff_id: str, dialing: str, outcome: str
-    ) -> dict[str, Any] | None:
-        conn = await self._get_conn()
-        cursor = await conn.execute(
-            "UPDATE handoffs SET dial_status = ?, updated_at = ? "
-            "WHERE handoff_id = ? AND dial_status = ?",
-            (outcome, _utcnow_iso(), handoff_id, dialing),
-        )
-        await conn.commit()
-        return await self._get_handoff(handoff_id) if cursor.rowcount else None
-
-    async def _get_handoff(self, handoff_id: str) -> dict[str, Any] | None:
+    async def get_handoff(self, handoff_id: str) -> dict[str, Any] | None:
         conn = await self._get_conn()
         row = await (
             await conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (handoff_id,))
@@ -1679,30 +1689,43 @@ class PostgresDurableStore:
                     )
         return _map_handoff(row) if row is not None else None
 
-    async def reserve_handoff_dial(self, handoff_id: str, dialing: str) -> dict[str, Any] | None:
+    async def get_handoff(self, handoff_id: str) -> dict[str, Any] | None:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "UPDATE handoffs SET dial_status = $1, updated_at = $2 WHERE handoff_id = $3 "
-                "AND status = 'CLAIMED' AND dial_status IS DISTINCT FROM $1 RETURNING *",
-                dialing,
-                _utcnow_iso(),
-                handoff_id,
-            )
+            row = await conn.fetchrow("SELECT * FROM handoffs WHERE handoff_id = $1", handoff_id)
         return _map_handoff(row) if row is not None else None
 
-    async def settle_handoff_dial(
-        self, handoff_id: str, dialing: str, outcome: str
-    ) -> dict[str, Any] | None:
+    async def reserve_handoff_dial(self, handoff_id: str) -> bool:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            reserved = await conn.fetchval(
+                """
+                UPDATE handoffs SET dial_status = $1, updated_at = $2
+                WHERE handoff_id = $3 AND status = 'CLAIMED' AND (
+                    dial_status IS NULL OR dial_status NOT IN ($1, $4)
+                    OR (dial_status = $1 AND updated_at < $5)
+                )
+                RETURNING handoff_id
+                """,
+                DIAL_RESERVED,
+                _utcnow_iso(),
+                handoff_id,
+                DIALING,
+                dial_reservation_cutoff(),
+            )
+        return reserved is not None
+
+    async def settle_handoff_dial(self, handoff_id: str, outcome: str) -> dict[str, Any] | None:
         pool = await self._get_pool()
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 "UPDATE handoffs SET dial_status = $1, updated_at = $2 "
-                "WHERE handoff_id = $3 AND dial_status = $4 RETURNING *",
+                "WHERE handoff_id = $3 AND dial_status IN ($4, $5) RETURNING *",
                 outcome,
                 _utcnow_iso(),
                 handoff_id,
-                dialing,
+                DIAL_RESERVED,
+                DIALING,
             )
         return _map_handoff(row) if row is not None else None
 
