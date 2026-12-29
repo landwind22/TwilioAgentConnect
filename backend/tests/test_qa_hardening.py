@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+import time
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
@@ -678,8 +679,6 @@ async def test_handoff_retry_reuses_id_and_rejects_post_handoff_dtmf() -> None:
 
 
 async def test_drain_bounds_stalled_handoff_and_remote_bus_dispatch() -> None:
-    import time
-
     from voice_agent.ops.bus import OpsEventBus
     from voice_agent.runtime.drain import DrainController
 
@@ -1171,6 +1170,11 @@ def test_call_intelligence_status_kpis_twiml_preview_and_language_switch() -> No
             )
             receive_turn_frames(ws)
 
+        # The call's status is saved just after Twilio is told to transfer the caller.
+        deadline = time.monotonic() + 3.0
+        while client.get(f"/api/calls/{call_sid}").json()["status"] != "HANDOFF":
+            assert time.monotonic() < deadline, "the transfer was never saved on the call"
+            time.sleep(0.02)
         detail = client.get(f"/api/calls/{call_sid}").json()
         intel = detail["intelligence"]
         assert intel["compliance_score"] == 100
