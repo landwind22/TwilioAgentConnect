@@ -12,13 +12,6 @@ logger = structlog.get_logger(__name__)
 
 
 class CallLifecycle:
-    """Ends calls whose caller is gone, so the console never shows a hung-up call as live.
-
-    A dropped socket stays LIVE while Twilio may still reconnect: its recovery session holds it open.
-    The sweep closes it once that session expires. The sweep reads only stored state, so it also
-    cleans up after a crashed or redeployed process.
-    """
-
     def __init__(
         self,
         durable: DurableStore,
@@ -59,7 +52,8 @@ class CallLifecycle:
             call_sid = str(call["call_sid"])
             if call_sid in self._drain.active_call_sids:
                 continue
-            if await self._hot_state.get_session(call_sid) is not None:
+            may_still_reconnect = await self._hot_state.get_session(call_sid) is not None
+            if may_still_reconnect:
                 continue
             ended += await self.end_call(call_sid, "Caller disconnected and did not reconnect.")
         return ended

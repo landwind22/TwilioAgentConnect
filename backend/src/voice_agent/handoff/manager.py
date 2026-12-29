@@ -56,12 +56,11 @@ def _recommend_next_step(reason_code: str) -> str:
     )
 
 
-def _actions_from_audit(audit_events: list[dict[str, Any]]) -> list[str]:
-    """Tool results in call order. Audit events arrive newest first."""
+def _actions_from_audit(newest_first: list[dict[str, Any]]) -> list[str]:
     return [
         f"{event['metadata']['tool_name']} "
         + ("succeeded" if event["metadata"].get("ok") else str(event["event_type"]).lower())
-        for event in reversed(audit_events)
+        for event in reversed(newest_first)
         if (event.get("metadata") or {}).get("execution_id")
     ]
 
@@ -117,7 +116,6 @@ class HandoffManager:
         )
 
     async def queue(self, packet: HandoffPacket) -> None:
-        """Put the caller on the Handoff Desk. Repeating it for the same handoff does nothing."""
         record = {
             "handoff_id": packet.handoff_id,
             "call_sid": packet.call_sid,
@@ -139,24 +137,30 @@ class HandoffManager:
             metadata={"handoff_id": packet.handoff_id, "urgency": packet.urgency},
         )
 
+    async def open_packet(self, call_sid: str) -> HandoffPacket | None:
+        handoff = await self._durable.get_open_handoff(call_sid)
+        return HandoffPacket.model_validate(handoff["packet"]) if handoff else None
+
     async def queue_without_briefing(
         self, *, call_sid: str, reason_code: str, caller_masked: str
-    ) -> None:
-        """Queue a caller the relay could not brief us on, using whatever the call left behind."""
+    ) -> HandoffPacket:
+        waiting = await self.open_packet(call_sid)
+        if waiting is not None:
+            return waiting
         detail = await self._durable.get_call_detail(call_sid) or {}
-        await self.queue(
-            self.build_packet(
-                call_sid=call_sid,
-                reason_code=reason_code,
-                caller_masked=str(detail.get("caller_masked") or caller_masked),
-                customer_name=str(detail.get("customer_name") or ""),
-                guardrail=GuardrailState.model_validate(detail.get("guardrail") or {}),
-                memory_entries=list(detail.get("memory_entries") or []),
-                executed_actions=_actions_from_audit(list(detail.get("audit_events") or [])),
-                recent_turns=list(detail.get("turns") or []),
-                handoff_id=call_sid,
-            )
+        packet = self.build_packet(
+            call_sid=call_sid,
+            reason_code=reason_code,
+            caller_masked=str(detail.get("caller_masked") or caller_masked),
+            customer_name=str(detail.get("customer_name") or ""),
+            guardrail=GuardrailState.model_validate(detail.get("guardrail") or {}),
+            memory_entries=list(detail.get("memory_entries") or []),
+            executed_actions=_actions_from_audit(list(detail.get("audit_events") or [])),
+            recent_turns=list(detail.get("turns") or []),
+            handoff_id=call_sid,
         )
+        await self.queue(packet)
+        return packet
 
     @staticmethod
     def parse_packet(handoff_data: str) -> HandoffPacket | None:

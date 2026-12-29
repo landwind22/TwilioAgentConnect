@@ -96,7 +96,7 @@ Aegis Voice Devpost Judge Demo is starting (zero API keys required):
 
 Suggested 60-second walkthrough:
   1. Open Call Simulator -> click "Run Live Judge Demo"
-  2. Optional (Chrome/Edge): click "Restart Call", enter PIN 4821, then toggle "Speak Responses" + "Voice Mic" (headphones recommended)
+  2. Optional (Chrome/Edge): click "Start Call", enter PIN 4821, then toggle "Speak Responses" + "Voice Mic" (headphones recommended)
   3. Open Live Operations -> click "Inspect TwiML" and Context Inspector -> "Intelligence"
   4. Open Handoff Queue -> claim the $4,200 conference handoff
   5. Open Eval Lab -> click "Run Full Eval Suite"

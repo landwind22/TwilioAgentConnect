@@ -27,8 +27,7 @@ def _extract_call_sid(event: dict[str, Any]) -> str:
 
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     call_sid = _SAFE_SID_RE.sub("", _extract_call_sid(event))[:40]
-    # Same room name the console shows for this call. Without a CallSid the room must still be
-    # unique, or two callers would hear each other.
+    # Without a CallSid the room must still be unique, or two callers would hear each other.
     room = f"aegis-handoff-{call_sid or uuid.uuid4().hex}"
     twiml = (
         '<?xml version="1.0" encoding="UTF-8"?>'

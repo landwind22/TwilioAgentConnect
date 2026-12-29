@@ -32,7 +32,6 @@ def _twiml_provider(name: str) -> str:
 
 
 def _voice_for(language: str, settings: Settings) -> str | None:
-    """The configured voice speaks the default language; others need a native voice of their own."""
     if language == DEFAULT_LANGUAGE:
         return settings.tts_voice
     if settings.tts_provider.lower() == "elevenlabs":
@@ -134,8 +133,6 @@ class TACIntegration:
         tts = _twiml_provider(self._settings.tts_provider)
         options: dict[str, Any] = {
             "action_url": self._settings.handoff_webhook_url,
-            # No welcomeGreeting: the runtime speaks the recorded-call disclosure on setup, so a
-            # TwiML greeting would play it twice and outside the audit trail.
             "tts_provider": tts,
             "voice": self._settings.tts_voice,
             "transcription_provider": stt,

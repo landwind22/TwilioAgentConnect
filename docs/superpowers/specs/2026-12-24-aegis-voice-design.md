@@ -57,7 +57,7 @@ Next.js App Router + TypeScript strict + Tailwind CSS v4 command center adhering
 
 ## 7. Production Deployment Topology
 AWS `us-east-1` (closest to Twilio `us1`) multi-AZ Terraform blueprint:
-- ALB with `idle_timeout = 3600` for long-lived WebSockets, `/health/ready` checks, and graceful deregistration delay.
+- ALB with `idle_timeout = 3600` for long-lived WebSockets, `/health/accepting` checks, and graceful deregistration delay.
 - ECS Fargate agent runtime scaling on ALB `ActiveConnectionCount` (concurrent calls, not RPS).
 - ElastiCache Valkey replication group (multi-AZ) for hot state & rate limits.
 - RDS PostgreSQL Multi-AZ for durable transcripts, disputes, and immutable audit logs.

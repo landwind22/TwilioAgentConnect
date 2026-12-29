@@ -27,7 +27,7 @@ class ToolSpec:
     input_schema: dict[str, Any] = field(
         default_factory=lambda: {"type": "object", "properties": {}}
     )
-    handoff_on_timeout: bool = False
+    handoff_on_failure: bool = False
 
     @property
     def mutates(self) -> bool:
@@ -101,7 +101,10 @@ class TimeoutToolRunner:
             await asyncio.sleep(filler_s)
             if not tool_task.done() and filler:
                 filler_emitted = True
-                await emit_filler(filler)
+                try:
+                    await emit_filler(filler)
+                except Exception as exc:
+                    logger.warning("filler_failed", tool=spec.name, error_type=type(exc).__name__)
 
         filler_task = asyncio.create_task(_emit_filler_if_slow())
         try:
@@ -113,7 +116,7 @@ class TimeoutToolRunner:
             except asyncio.CancelledError:
                 pass
             except Exception as exc:
-                logger.warning("tool_cleanup_error", tool=spec.name, error=str(exc))
+                logger.warning("tool_cleanup_error", tool=spec.name, error_type=type(exc).__name__)
             return ToolOutcome(
                 ok=False,
                 tool_name=spec.name,
@@ -122,7 +125,7 @@ class TimeoutToolRunner:
                 duration_ms=round((time.perf_counter() - started) * 1000, 2),
                 filler_emitted=filler_emitted,
                 timed_out=True,
-                requires_handoff=spec.handoff_on_timeout,
+                requires_handoff=spec.handoff_on_failure,
                 data={"timeout_ms": spec.timeout_ms},
             )
         except asyncio.CancelledError:
@@ -138,7 +141,8 @@ class TimeoutToolRunner:
                 spoken_response=fallback,
                 duration_ms=round((time.perf_counter() - started) * 1000, 2),
                 filler_emitted=filler_emitted,
-                data={"error": str(exc)},
+                requires_handoff=spec.handoff_on_failure,
+                data={"error": type(exc).__name__},
             )
         finally:
             if not filler_task.done():

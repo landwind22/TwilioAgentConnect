@@ -141,7 +141,7 @@ class TwilioConversationMemoryClient:
                 degraded=False,
             )
         except httpx.HTTPError as exc:
-            logger.warning("twilio_memory_load_failed", error=str(exc))
+            logger.warning("twilio_memory_load_failed", error_type=type(exc).__name__)
             local = await self._fallback.load_context(caller_phone, customer_id)
             return CallerMemoryContext(
                 caller_phone=caller_phone,

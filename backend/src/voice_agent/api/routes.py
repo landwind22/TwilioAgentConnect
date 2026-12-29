@@ -10,6 +10,7 @@ from voice_agent.evals.scenarios import GOLDEN_SCENARIOS
 from voice_agent.handoff.manager import conference_room
 from voice_agent.intelligence import analyze_call
 from voice_agent.security.twilio_auth import verify_operator_api_key
+from voice_agent.services.specialist_dial import DIALING
 from voice_agent.speech import SUPPORTED_LANGUAGES
 
 CALL_LIST_LIMIT = 200
@@ -151,7 +152,7 @@ async def list_handoffs(request: Request) -> dict[str, Any]:
     for item in handoffs:
         if item.get("status") == "CLAIMED":
             item["conference_room"] = conference_room(item["handoff_id"])
-            item["dial_status"] = dial_status
+            item["dial_status"] = item["dial_status"] or dial_status
     return {"handoffs": handoffs}
 
 
@@ -174,9 +175,30 @@ async def claim_handoff(
                 detail="Handoff is no longer in QUEUED status.",
             )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Handoff not found.")
-    updated["conference_room"] = conference_room(handoff_id)
-    updated["dial_status"] = await request.app.state.specialist_dialer.dial(handoff_id)
-    await request.app.state.ops_bus.publish("handoff_updated", updated)
+    return await _ring_specialist(updated, request)
+
+
+@router.post("/handoffs/{handoff_id}/dial")
+async def dial_specialist_again(handoff_id: str, request: Request) -> dict[str, Any]:
+    handoffs = await request.app.state.durable.list_handoffs()
+    handoff = next((h for h in handoffs if h["handoff_id"] == handoff_id), None)
+    if handoff is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Handoff not found.")
+    if handoff["status"] != "CLAIMED" or handoff["dial_status"] == DIALING:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only a claimed handoff whose specialist has not been called can be dialed.",
+        )
+    return await _ring_specialist(handoff, request)
+
+
+async def _ring_specialist(handoff: dict[str, Any], request: Request) -> dict[str, Any]:
+    state = request.app.state
+    handoff_id = str(handoff["handoff_id"])
+    dial_status = await state.specialist_dialer.dial(handoff_id)
+    saved = await state.durable.set_handoff_dial_status(handoff_id, dial_status)
+    updated = {**(saved or handoff), "conference_room": conference_room(handoff_id)}
+    await state.ops_bus.publish("handoff_updated", updated)
     return updated
 
 

@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.datastructures import FormData
+from starlette.websockets import WebSocketDisconnected
 from structlog.typing import EventDict, Processor, WrappedLogger
 
 from voice_agent.api.routes import router as api_router
@@ -95,6 +96,8 @@ def configure_logging(log_level: str, *, json_logs: bool = False) -> int:
     logging.getLogger().setLevel(level)
     for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         logging.getLogger(logger_name).setLevel(level)
+    # httpx logs full request URLs at INFO, and Twilio Lookup URLs contain the caller's number.
+    logging.getLogger("httpx").setLevel(max(level, logging.WARNING))
     renderer: Processor = (
         structlog.processors.JSONRenderer()
         if json_logs
@@ -250,6 +253,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def health_live() -> dict[str, str]:
         return {"status": "alive"}
 
+    @app.get("/health/accepting")
+    async def health_accepting(request: Request) -> JSONResponse:
+        """For load balancers. A shared database outage must not get every node replaced mid-call."""
+        draining = request.app.state.drain.is_draining
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE if draining else status.HTTP_200_OK,
+            content={"accepting": not draining},
+        )
+
     @app.get("/health/ready")
     async def health_ready(request: Request) -> JSONResponse:
         drain: DrainController = request.app.state.drain
@@ -277,17 +289,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             content={"status": "ready", "active_calls": drain.active_count},
         )
 
-    async def _queue_without_briefing(call_sid: str, reason_code: str, caller_masked: str) -> None:
+    async def _conference_without_briefing(
+        call_sid: str, reason_code: str, caller_masked: str
+    ) -> Response:
+        twiml = HandoffManager.conference_twiml(call_sid)
         try:
             async with asyncio.timeout(HANDOFF_WEBHOOK_BUDGET_SECONDS):
-                await app.state.handoff_manager.queue_without_briefing(
+                packet = await app.state.handoff_manager.queue_without_briefing(
                     call_sid=call_sid, reason_code=reason_code, caller_masked=caller_masked
                 )
+                twiml = HandoffManager.conference_twiml(packet.handoff_id, packet.language)
                 await app.state.lifecycle.end_call(
                     call_sid, "Caller moved to the specialist queue.", status="HANDOFF"
                 )
         except Exception as exc:
             logger.error("handoff_queue_failed", call_sid=call_sid, error_type=type(exc).__name__)
+        return Response(content=twiml, media_type="application/xml")
 
     @app.post("/twiml")
     async def twiml_voice_webhook(request: Request) -> Response:
@@ -295,9 +312,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if request.app.state.drain.is_draining:
             form = await request.form()
             call_sid = _form_call_sid(form) or f"drain-{uuid.uuid4().hex[:8]}"
-            await _queue_without_briefing(call_sid, "drain_deadline", _form_caller(form))
-            return Response(
-                content=HandoffManager.conference_twiml(call_sid), media_type="application/xml"
+            return await _conference_without_briefing(
+                call_sid, "drain_deadline", _form_caller(form)
             )
         twiml_xml = request.app.state.tac_integration.build_conversation_relay_twiml()
         return Response(content=twiml_xml, media_type="application/xml")
@@ -321,10 +337,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         packet = HandoffManager.parse_packet(handoff_data)
         if packet is None:
             call_sid = call_sid or f"relay-{uuid.uuid4().hex[:8]}"
-            await _queue_without_briefing(call_sid, "runtime_error", _form_caller(form))
-            return Response(
-                content=HandoffManager.conference_twiml(call_sid), media_type="application/xml"
-            )
+            return await _conference_without_briefing(call_sid, "runtime_error", _form_caller(form))
 
         try:
             async with asyncio.timeout(HANDOFF_WEBHOOK_BUDGET_SECONDS):
@@ -498,7 +511,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await orchestrator.handle_error(event)
         except WebSocketDisconnect as exc:
             may_reconnect = exc.code != CALLER_HUNG_UP_CLOSE_CODE
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, WebSocketDisconnected):
             may_reconnect = True
         except Exception as exc:
             logger.warning(

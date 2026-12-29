@@ -200,7 +200,7 @@ resource "aws_lb_target_group" "runtime" {
   deregistration_delay = 120
 
   health_check {
-    path                = "/health/ready"
+    path                = "/health/accepting"
     healthy_threshold   = 2
     unhealthy_threshold = 2
     interval            = 10

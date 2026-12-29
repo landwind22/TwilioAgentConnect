@@ -15,6 +15,10 @@ from voice_agent.security.credentials import hash_secret
 from voice_agent.security.redaction import PIIRedactor
 
 WIRE_FRAME_DISPLAY_LIMIT = 120
+_POSTGRES_CONNECT_TIMEOUT_SECONDS = 5.0
+_POSTGRES_COMMAND_TIMEOUT_SECONDS = 2.0
+_POSTGRES_SCHEMA_TIMEOUT_SECONDS = 600.0
+_POSTGRES_SCHEMA_LOCK_ID = 4021
 _STAGE_FOR_ENDED_STATUS = {"CLOSED": "CLOSED", "HANDOFF": "HANDOFF_IN_PROGRESS"}
 
 SEED_CUSTOMERS: list[dict[str, Any]] = [
@@ -230,6 +234,7 @@ CREATE TABLE IF NOT EXISTS handoffs (
     urgency TEXT NOT NULL,
     status TEXT NOT NULL,
     claimed_by TEXT,
+    dial_status TEXT,
     packet_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -339,6 +344,7 @@ def _map_handoff(row: Any) -> dict[str, Any]:
         "urgency": row["urgency"],
         "status": row["status"],
         "claimed_by": row["claimed_by"],
+        "dial_status": row["dial_status"],
         "packet": json.loads(row["packet_json"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -476,6 +482,12 @@ class DurableStore(Protocol):
         allowed_from_statuses: tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None: ...
 
+    async def set_handoff_dial_status(
+        self, handoff_id: str, dial_status: str
+    ) -> dict[str, Any] | None: ...
+
+    async def get_open_handoff(self, call_sid: str) -> dict[str, Any] | None: ...
+
     async def list_handoffs(self) -> list[dict[str, Any]]: ...
 
     async def save_eval_run(self, eval_run: dict[str, Any]) -> None: ...
@@ -508,6 +520,9 @@ class SQLiteDurableStore:
     async def init_schema(self, *, seed_demo: bool = True) -> None:
         conn = await self._get_conn()
         await conn.executescript(_SQLITE_SCHEMA)
+        columns = await (await conn.execute("PRAGMA table_info(handoffs)")).fetchall()
+        if "dial_status" not in {column["name"] for column in columns}:
+            await conn.execute("ALTER TABLE handoffs ADD COLUMN dial_status TEXT")
         if not seed_demo:
             await conn.commit()
             return
@@ -580,8 +595,8 @@ class SQLiteDurableStore:
                 customer_id = excluded.customer_id,
                 customer_name = excluded.customer_name,
                 guardrail_json = excluded.guardrail_json,
-                avg_ttft_ms = excluded.avg_ttft_ms,
-                last_ttft_ms = excluded.last_ttft_ms,
+                avg_ttft_ms = COALESCE(excluded.avg_ttft_ms, calls.avg_ttft_ms),
+                last_ttft_ms = COALESCE(excluded.last_ttft_ms, calls.last_ttft_ms),
                 updated_at = excluded.updated_at,
                 ended_at = excluded.ended_at
             """,
@@ -699,7 +714,6 @@ class SQLiteDurableStore:
         return [_map_call_summary(r) for r in await cursor.fetchall()]
 
     async def close_live_call(self, call_sid: str, status: str = "CLOSED") -> bool:
-        """End a call that is still marked LIVE. A call that already ended is left untouched."""
         conn = await self._get_conn()
         cursor = await conn.execute(
             """
@@ -1006,6 +1020,33 @@ class SQLiteDurableStore:
         ).fetchone()
         return _map_handoff(row) if row is not None else None
 
+    async def set_handoff_dial_status(
+        self, handoff_id: str, dial_status: str
+    ) -> dict[str, Any] | None:
+        conn = await self._get_conn()
+        await conn.execute(
+            "UPDATE handoffs SET dial_status = ?, updated_at = ? WHERE handoff_id = ?",
+            (dial_status, _utcnow_iso(), handoff_id),
+        )
+        await conn.commit()
+        row = await (
+            await conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (handoff_id,))
+        ).fetchone()
+        return _map_handoff(row) if row is not None else None
+
+    async def get_open_handoff(self, call_sid: str) -> dict[str, Any] | None:
+        conn = await self._get_conn()
+        row = await (
+            await conn.execute(
+                """
+                SELECT * FROM handoffs WHERE call_sid = ? AND status <> 'RESOLVED'
+                ORDER BY created_at LIMIT 1
+                """,
+                (call_sid,),
+            )
+        ).fetchone()
+        return _map_handoff(row) if row is not None else None
+
     async def list_handoffs(self) -> list[dict[str, Any]]:
         conn = await self._get_conn()
         rows = await (
@@ -1068,13 +1109,25 @@ class PostgresDurableStore:
 
     async def _get_pool(self) -> asyncpg.Pool:
         if self._pool is None:
-            self._pool = await asyncpg.create_pool(self._dsn, min_size=2, max_size=20)
+            self._pool = await asyncpg.create_pool(
+                self._dsn,
+                min_size=2,
+                max_size=20,
+                timeout=_POSTGRES_CONNECT_TIMEOUT_SECONDS,
+                command_timeout=_POSTGRES_COMMAND_TIMEOUT_SECONDS,
+            )
         return self._pool
 
     async def init_schema(self, *, seed_demo: bool = True) -> None:
         pool = await self._get_pool()
-        async with pool.acquire() as conn:
-            await conn.execute(_POSTGRES_SCHEMA)
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock($1)",
+                _POSTGRES_SCHEMA_LOCK_ID,
+                timeout=_POSTGRES_SCHEMA_TIMEOUT_SECONDS,
+            )
+            await conn.execute(_POSTGRES_SCHEMA, timeout=_POSTGRES_SCHEMA_TIMEOUT_SECONDS)
+            await conn.execute("ALTER TABLE handoffs ADD COLUMN IF NOT EXISTS dial_status TEXT")
             if not seed_demo:
                 return
             for cust in SEED_CUSTOMERS:
@@ -1140,8 +1193,10 @@ class PostgresDurableStore:
                 ON CONFLICT(call_sid) DO UPDATE SET
                     stage = EXCLUDED.stage, status = EXCLUDED.status,
                     customer_id = EXCLUDED.customer_id, customer_name = EXCLUDED.customer_name,
-                    guardrail_json = EXCLUDED.guardrail_json, avg_ttft_ms = EXCLUDED.avg_ttft_ms,
-                    last_ttft_ms = EXCLUDED.last_ttft_ms, updated_at = EXCLUDED.updated_at,
+                    guardrail_json = EXCLUDED.guardrail_json,
+                    avg_ttft_ms = COALESCE(EXCLUDED.avg_ttft_ms, calls.avg_ttft_ms),
+                    last_ttft_ms = COALESCE(EXCLUDED.last_ttft_ms, calls.last_ttft_ms),
+                    updated_at = EXCLUDED.updated_at,
                     ended_at = EXCLUDED.ended_at
                 """,
                 call["call_sid"],
@@ -1265,7 +1320,6 @@ class PostgresDurableStore:
         return [_map_call_summary(r) for r in rows]
 
     async def close_live_call(self, call_sid: str, status: str = "CLOSED") -> bool:
-        """End a call that is still marked LIVE. A call that already ended is left untouched."""
         pool = await self._get_pool()
         async with pool.acquire() as conn:
             closed = await conn.fetchval(
@@ -1565,6 +1619,32 @@ class PostgresDurableStore:
                         now,
                         handoff_id,
                     )
+        return _map_handoff(row) if row is not None else None
+
+    async def set_handoff_dial_status(
+        self, handoff_id: str, dial_status: str
+    ) -> dict[str, Any] | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "UPDATE handoffs SET dial_status = $1, updated_at = $2 "
+                "WHERE handoff_id = $3 RETURNING *",
+                dial_status,
+                _utcnow_iso(),
+                handoff_id,
+            )
+        return _map_handoff(row) if row is not None else None
+
+    async def get_open_handoff(self, call_sid: str) -> dict[str, Any] | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT * FROM handoffs WHERE call_sid = $1 AND status <> 'RESOLVED'
+                ORDER BY created_at LIMIT 1
+                """,
+                call_sid,
+            )
         return _map_handoff(row) if row is not None else None
 
     async def list_handoffs(self) -> list[dict[str, Any]]:

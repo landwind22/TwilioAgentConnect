@@ -12,13 +12,27 @@ end
 return count
 """
 
+_SAVE_SESSION_LUA = """
+local held = redis.call('GET', KEYS[1])
+if held and ARGV[3] == '0' and cjson.decode(held)['owner'] ~= cjson.decode(ARGV[1])['owner'] then
+    return 0
+end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+return 1
+"""
+
 
 class HotStateStore(Protocol):
     async def get_session(self, call_sid: str) -> dict[str, Any] | None: ...
 
     async def save_session(
-        self, call_sid: str, payload: dict[str, Any], ttl_seconds: int = 3600
-    ) -> None: ...
+        self,
+        call_sid: str,
+        payload: dict[str, Any],
+        ttl_seconds: int = 3600,
+        *,
+        take_over: bool = True,
+    ) -> bool: ...
 
     async def delete_session(self, call_sid: str) -> None: ...
 
@@ -61,9 +75,18 @@ class InMemoryHotStateStore:
         return dict(entry[1])
 
     async def save_session(
-        self, call_sid: str, payload: dict[str, Any], ttl_seconds: int = 3600
-    ) -> None:
+        self,
+        call_sid: str,
+        payload: dict[str, Any],
+        ttl_seconds: int = 3600,
+        *,
+        take_over: bool = True,
+    ) -> bool:
+        held = await self.get_session(call_sid)
+        if held is not None and not take_over and held.get("owner") != payload.get("owner"):
+            return False
         self._sessions[call_sid] = (time.monotonic() + ttl_seconds, dict(payload))
+        return True
 
     async def delete_session(self, call_sid: str) -> None:
         self._sessions.pop(call_sid, None)
@@ -117,13 +140,19 @@ class RedisHotStateStore:
         return parsed
 
     async def save_session(
-        self, call_sid: str, payload: dict[str, Any], ttl_seconds: int = 3600
-    ) -> None:
-        await self._client.set(
-            f"{self.SESSION_PREFIX}{call_sid}",
-            json.dumps(payload),
-            ex=ttl_seconds,
+        self,
+        call_sid: str,
+        payload: dict[str, Any],
+        ttl_seconds: int = 3600,
+        *,
+        take_over: bool = True,
+    ) -> bool:
+        script = self._client.register_script(_SAVE_SESSION_LUA)
+        saved = await script(
+            keys=[f"{self.SESSION_PREFIX}{call_sid}"],
+            args=[json.dumps(payload), str(ttl_seconds), str(int(take_over))],
         )
+        return bool(saved)
 
     async def delete_session(self, call_sid: str) -> None:
         await self._client.delete(f"{self.SESSION_PREFIX}{call_sid}")

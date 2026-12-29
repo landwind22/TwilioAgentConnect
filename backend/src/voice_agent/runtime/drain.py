@@ -151,7 +151,6 @@ class DrainController:
     def start_temporary_drain(
         self, seconds: float, on_resume: Callable[[], Awaitable[None]]
     ) -> None:
-        """Drain that lifts itself, so a public demo cannot be left refusing calls."""
         self.start_drain()
 
         async def _resume() -> None:
@@ -168,7 +167,6 @@ class DrainController:
     async def trigger_handoff(
         self, call_sid: str, reason_code: str = "supervisor_takeover"
     ) -> bool:
-        """True only when the caller was actually sent to a specialist."""
         handler = self._active_handlers.get(call_sid)
         if handler is not None:
             return await handler(reason_code)

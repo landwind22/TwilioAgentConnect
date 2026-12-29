@@ -73,12 +73,12 @@ sequenceDiagram
 
 Wait for `http://127.0.0.1:8000/health/ready`, then open **`http://127.0.0.1:3000`**:
 1. **Call Simulator → Run Live Judge Demo**: Watches a live 7-step, 16-second ConversationRelay session over `/ws/conversation-relay` (prompt-injection lock, masked DTMF PIN `4821`, flagged charges, mid-call STT failover `deepgram -> google`, card freeze, and `$4,200` warm handoff).
-2. **Browser Voice Mode** (optional, Chrome/Edge, headphones recommended): Click **Restart Call**, enter PIN `4821`, then toggle **Speak Responses** + **Voice Mic** to talk to Aegis aloud and interrupt mid-sentence with hands-free voice barge-in.
+2. **Browser Voice Mode** (optional, Chrome/Edge, headphones recommended): Click **Start Call**, enter PIN `4821`, then toggle **Speak Responses** + **Voice Mic** to talk to Aegis aloud and interrupt mid-sentence with hands-free voice barge-in.
 3. **Live Operations → Inspect TwiML**: Displays the real `twilio-agent-connect` XML with `en-US`, `es-US`, `fr-FR`, and a `<Failover>` block containing backup `<Language>` entries, alongside live P50/P95 TTFT, SLA %, Policy Blocks, and PII Scrubbed counts.
 4. **Context Inspector → Intelligence**: Reviews the redacted Conversation Intelligence scorecard (`0–100`), compliance checks, risk signals, and one-click **Copy Briefing**.
 5. **Handoff Queue → Claim Handoff** & **Eval Lab → Run Full Eval Suite**: Claims the escalated conference room and executes all 6 golden WebSocket regression tests.
 
-See [DEVPOST.md](DEVPOST.md) for the full Devpost submission write-up, judging rubric matrix, and 3-minute demo video script.
+See [DEVPOST.md](DEVPOST.md) for the full Devpost submission write-up, judging rubric matrix, and demo video script.
 
 ## Twilio Stack Coverage Matrix
 
@@ -105,7 +105,7 @@ uv run uvicorn voice_agent.main:create_app --factory --host 127.0.0.1 --port 800
 
 Verify health: `curl http://127.0.0.1:8000/health/ready`
 
-### 2. Frontend (Node 26 + `pnpm`)
+### 2. Frontend (Node 22 + `pnpm`)
 
 ```bash
 cd frontend
@@ -168,7 +168,7 @@ Point your Twilio Voice number webhook to `POST https://<your-domain>/twiml` and
 ### Warm Handoff Specialist Conference Join
 1. When a call escalates, Twilio posts `HandoffData` to `POST /webhooks/handoff`. The caller waits in an isolated `<Conference>` named `aegis-handoff-{handoff_id}`. Calls that reach `POST /twiml` while the runtime is draining, and relay sessions that fail without a briefing, wait in `aegis-handoff-{CallSid}` and appear in the Handoff Desk when the durable store is reachable.
 2. In the **Handoff Desk** tab, click **Claim Handoff** (calls `POST /api/handoffs/{handoff_id}/claim`; duplicate claims return HTTP `409 Conflict`).
-3. If `TWILIO_PHONE_NUMBER` and `TWILIO_SPECIALIST_PHONE` are set, the claim rings the specialist into that room. The card shows whether the call was placed.
+3. If `TWILIO_PHONE_NUMBER` and `TWILIO_SPECIALIST_PHONE` are set, the claim rings the specialist into that room. The card shows whether the call was placed, and offers to call again when it failed.
 4. If either number is missing, or the dial fails, join the displayed room yourself with Twilio Flex/TaskRouter or the REST API:
 
 ```bash
@@ -184,9 +184,10 @@ curl -X POST "https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/C
 ### Reliability Behaviour
 - **Dropped connections:** the TwiML sets `applicationReconnect="true"`, so ConversationRelay reconnects after a lost socket. The runtime restores the verified session and does not repeat the greeting.
 - **Ended calls:** a normal hang-up closes the call at once. A sweep every `CALL_SWEEP_INTERVAL_SECONDS` closes calls whose session has expired.
-- **Readiness:** `/health/ready` returns `503` while draining, and when the database or session store does not answer.
+- **Health:** `/health/ready` returns `503` while draining, and when the database or session store does not answer. Use it for deploy gates and alerts. Load balancers use `/health/accepting`, which reports draining only, so a database outage does not replace nodes that hold live calls.
+- **Database outage:** PostgreSQL commands time out after 2 seconds. The caller goes to a specialist, and Twilio carries the briefing back in `HandoffData`.
 - **Drain:** without Twilio credentials, a drain started from the console ends after `DEMO_DRAIN_RESUME_SECONDS`, so one visitor cannot take the public demo offline. With Twilio credentials, the node stays drained until it restarts or receives `{"draining": false}` on `POST /api/admin/drain`.
-- **Languages:** disclosures, refusals, fillers and handoff messages are spoken in English, Spanish or French, following the active relay language.
+- **Languages:** the opening disclosure is in English. Refusals, fillers, results and handoff messages then follow the active relay language: English, Spanish or French.
 
 ### Production Environment Variables
 - `APP_ENV=production` **requires** `OPERATOR_API_KEY` (server refuses to start without it; `/api/*` enforces constant-time `X-API-Key`, `/ws/ops` accepts the `X-API-Key` header or a single-use 30s `?ticket=` issued via `POST /api/ops/ws-ticket`). Demo customer seeds run only when `APP_ENV=local`.

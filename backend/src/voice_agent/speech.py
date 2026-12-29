@@ -1,9 +1,3 @@
-"""Every deterministic sentence a caller can hear, in each supported language.
-
-Audit reasons are written for operators; these are written for callers. Keep the two apart so an
-internal tool name or instruction is never read aloud.
-"""
-
 from dataclasses import dataclass
 
 DEFAULT_LANGUAGE = "en-US"

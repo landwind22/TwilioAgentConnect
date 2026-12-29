@@ -13,8 +13,6 @@ DIAL_FAILED = "specialist_dial_failed"
 
 
 class SpecialistDialer:
-    """Rings the on-call specialist into the caller's conference when a handoff is claimed."""
-
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 

@@ -68,7 +68,7 @@ def build_fraud_domain_pack(
             )
             return True
         except Exception as exc:
-            logger.warning("memory_observation_failed", error=str(exc), tags=tags)
+            logger.warning("memory_observation_failed", error_type=type(exc).__name__, tags=tags)
             return False
 
     async def freeze_card(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -185,7 +185,7 @@ def build_fraud_domain_pack(
             filler_phrase=speech.FILLER_FREEZE,
             spoken_fallback=speech.FALLBACK_FREEZE,
             handler=freeze_card,
-            handoff_on_timeout=True,
+            handoff_on_failure=True,
             input_schema={
                 "type": "object",
                 "properties": {
@@ -219,6 +219,7 @@ def build_fraud_domain_pack(
             filler_phrase=speech.FILLER_REPLACEMENT,
             spoken_fallback=speech.FALLBACK_REPLACEMENT,
             handler=request_replacement_card,
+            handoff_on_failure=True,
             input_schema={
                 "type": "object",
                 "properties": {
@@ -249,6 +250,7 @@ def build_fraud_domain_pack(
             filler_phrase=speech.SILENT,
             spoken_fallback=speech.FALLBACK_ESCALATE,
             handler=escalate_to_specialist,
+            handoff_on_failure=True,
         ),
     ]
     return {spec.name: spec for spec in specs}

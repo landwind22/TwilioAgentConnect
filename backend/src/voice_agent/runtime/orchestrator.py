@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnect, WebSocketDisconnected
 
 from voice_agent import speech
 from voice_agent.config import Settings
@@ -47,6 +47,7 @@ logger = structlog.get_logger(__name__)
 SendMessageCallback = Callable[[OutboundRelayMessage], Awaitable[None]]
 
 RECONNECT_WINDOW_SECONDS = 120
+HANDOFF_QUEUE_BUDGET_SECONDS = 2.0
 
 _ESCALATION_KEYWORDS = (
     "human",
@@ -121,8 +122,6 @@ def _extract_config_updated_event(value: dict[str, Any]) -> ConfigUpdatedEvent:
 
 @dataclass
 class _Turn:
-    """What one spoken reply has said, run and measured so far."""
-
     turn_id: int
     started: float = field(default_factory=time.perf_counter)
     redactor: StreamingPIIRedactor = field(default_factory=StreamingPIIRedactor)
@@ -152,7 +151,6 @@ def _instant_latency(total_ms: float) -> dict[str, Any]:
 
 
 def _describe_action(outcome: ToolOutcome, *, mutates: bool) -> str | None:
-    """One line for the specialist and the model. None when the tool did not run."""
     if outcome.ok:
         if outcome.data.get("already_frozen"):
             return f"{outcome.tool_name} already_applied"
@@ -171,13 +169,17 @@ def _handoff_reason_for(outcome: ToolOutcome, guardrail: GuardrailState) -> str 
         return None
     if outcome.policy_code == "POLICY_DENIED":
         return guardrail.handoff_reason_code or "high_risk_account_takeover"
-    if outcome.timed_out:
+    if outcome.policy_code in ("TOOL_TIMEOUT", "TOOL_ERROR"):
         return "runtime_error"
     if outcome.policy_code == "ESCALATION_REQUIRED":
         if outcome.tool_name == "open_fraud_dispute":
             return "high_value_dispute"
         return "high_risk_account_takeover"
     return "caller_requested_human"
+
+
+def _names_another_provider(name: object, active: str) -> bool:
+    return isinstance(name, str) and name.casefold() != active.casefold()
 
 
 class TurnOrchestrator:
@@ -217,6 +219,8 @@ class TurnOrchestrator:
         self.memory_context = CallerMemoryContext(caller_phone="")
         self.guardrails = GuardrailEngine()
 
+        self._connection_id = uuid.uuid4().hex
+        self._owns_session = False
         self.active_turn_id = 0
         self._active_task: asyncio.Task[None] | None = None
         self._writes: set[asyncio.Task[Any]] = set()
@@ -260,10 +264,9 @@ class TurnOrchestrator:
         if not self._unsaved_frames or not self.call_sid:
             return
         frames, self._unsaved_frames = self._unsaved_frames, []
-        await self._finish_write(self._durable.append_wire_frames(self.call_sid, frames))
+        await self._shield_from_barge_in(self._durable.append_wire_frames(self.call_sid, frames))
 
-    async def _finish_write[T](self, write: Coroutine[Any, Any, T]) -> T:
-        """Let a write run to the end even when barge-in cancels the turn that started it."""
+    async def _shield_from_barge_in[T](self, write: Coroutine[Any, Any, T]) -> T:
         task = asyncio.create_task(write)
         self._writes.add(task)
         task.add_done_callback(self._writes.discard)
@@ -276,7 +279,6 @@ class TurnOrchestrator:
         return phrase.text(self._active_language)
 
     async def _emit_token(self, turn_id: int, token: str, *, last: bool = False) -> bool:
-        """Send speech. Frames are saved once per reply, so the database never delays a token."""
         async with self._send_lock:
             if not self._is_current(turn_id):
                 return False
@@ -289,10 +291,11 @@ class TurnOrchestrator:
             await self._save_frames()
         return True
 
-    async def _save_session(self, ttl_seconds: int) -> None:
-        await self._hot_state.save_session(
+    async def _save_session(self, ttl_seconds: int, *, take_over: bool = False) -> bool:
+        return await self._hot_state.save_session(
             self.call_sid,
             {
+                "owner": self._connection_id,
                 "call_sid": self.call_sid,
                 "stage": self.guardrails.state.stage.value,
                 "status": self._status,
@@ -303,14 +306,35 @@ class TurnOrchestrator:
                 "active_language": self._active_language,
             },
             ttl_seconds=ttl_seconds,
+            take_over=take_over,
         )
+
+    async def _is_superseded(self) -> bool:
+        """Twilio may reconnect a call before this connection notices that its own socket is dead."""
+        if not self._owns_session:
+            return False
+        try:
+            held = await self._hot_state.get_session(self.call_sid)
+        except Exception as exc:
+            logger.error(
+                "session_store_unavailable", call_sid=self.call_sid, error_type=type(exc).__name__
+            )
+            return False
+        return held is not None and held.get("owner") != self._connection_id
 
     async def _persist_call_state(self, *, ended: bool = False) -> None:
         if not self.call_sid:
             return
         async with self._persist_lock:
-            if not ended and self._is_terminal_or_handoff():
-                return
+            if not ended:
+                if self._is_terminal_or_handoff():
+                    return
+                saved = await self._save_session(
+                    self._settings.session_ttl_seconds, take_over=not self._owns_session
+                )
+                if not saved:
+                    return
+                self._owns_session = True
             avg_ttft = (
                 round(sum(self._ttft_samples) / len(self._ttft_samples), 2)
                 if self._ttft_samples
@@ -332,12 +356,9 @@ class TurnOrchestrator:
                 "last_ttft_ms": last_ttft,
                 "ended_at": ended_at,
             }
+            await self._durable.upsert_call(record)
             if ended:
-                await self._durable.upsert_call(record)
                 await self._hot_state.delete_session(self.call_sid)
-            else:
-                await self._save_session(self._settings.session_ttl_seconds)
-                await self._durable.upsert_call(record)
         public_record = {k: v for k, v in record.items() if k != "caller_phone"}
         await self._ops.publish("call_updated", public_record)
 
@@ -351,6 +372,11 @@ class TurnOrchestrator:
         setup_wire = event.model_dump(by_alias=True)
         setup_wire["from"] = self.caller_masked
         await self._record_frame("inbound", "setup", setup_wire)
+
+        waiting = await self._handoff.open_packet(self.call_sid)
+        if waiting is not None:
+            await self._resume_handoff(waiting)
+            return
 
         existing_session = await self._hot_state.get_session(event.call_sid)
         if (
@@ -476,6 +502,18 @@ class TurnOrchestrator:
         await self._persist_call_state()
         await self._emit_token(self.active_turn_id, greeting, last=True)
 
+    async def _resume_handoff(self, packet: HandoffPacket) -> None:
+        call = await self._durable.get_call_detail(self.call_sid) or {}
+        self.guardrails = GuardrailEngine(
+            GuardrailState.model_validate(call.get("guardrail") or {})
+        )
+        self.customer = await self._durable.get_customer_by_phone(self.caller_phone)
+        self._active_language = packet.language
+        self._pending_handoff_packet = packet
+        self._handoff_queued = True
+        self._owns_session = await self._save_session(RECONNECT_WINDOW_SECONDS, take_over=True)
+        await self.trigger_warm_handoff(packet.reason_code)
+
     def _build_opening_greeting(self) -> str:
         if self.customer and self.memory_context.entries:
             first_name = str(self.customer["full_name"]).split(" ")[0]
@@ -487,9 +525,12 @@ class TurnOrchestrator:
         return self._settings.welcome_greeting
 
     async def cancel_active_turn(self) -> None:
+        current = asyncio.current_task()
+        if current in self._writes:
+            return
         task = self._active_task
         self._active_task = None
-        if task is not None and task is not asyncio.current_task() and not task.done():
+        if task is not None and task is not current and not task.done():
             task.cancel()
             try:
                 await task
@@ -502,6 +543,9 @@ class TurnOrchestrator:
         interrupted_turn = self.active_turn_id
         self.active_turn_id += 1
         await self.cancel_active_turn()
+        await self._settle_writes()
+        if self._is_terminal_or_handoff():
+            return
 
         heard = PIIRedactor.redact(event.utterance_until_interrupt.strip()).text
         interrupt_wire = event.model_dump(by_alias=True)
@@ -649,6 +693,8 @@ class TurnOrchestrator:
         turn = _Turn(turn_id)
         try:
             await self._settle_writes()
+            if self._is_terminal_or_handoff():
+                return
             safe_prompt = await self._record_prompt(turn_id, event)
             guardrail_ms = turn.elapsed_ms()
 
@@ -695,46 +741,21 @@ class TurnOrchestrator:
                 "total_ms": total_ms,
                 "filler_emitted": turn.filler_emitted,
             }
-            self._history.append({"role": "assistant", "content": turn.reply})
-            await self._save_frames()
-            await self._durable.append_turn(
-                self.call_sid,
-                turn_id,
-                "assistant",
-                turn.reply,
-                latency=latency,
-                tool_events=turn.tool_events,
-            )
-            self._persisted_assistant_turns.add(turn_id)
-            await self._persist_call_state()
-            await self._ops.publish(
-                "turn_completed",
-                {
-                    "call_sid": self.call_sid,
-                    "turn_id": turn_id,
-                    "user_text": safe_prompt,
-                    "assistant_text": turn.reply,
-                    "latency": latency,
-                    "tool_events": turn.tool_events,
-                },
-            )
-            if turn.handoff_reason:
-                await self.trigger_warm_handoff(turn.handoff_reason, urgency="HIGH")
-            else:
-                await self._emit_token(turn_id, "", last=True)
+            await self._shield_from_barge_in(self._finish_turn(turn, safe_prompt, latency))
 
-        except WebSocketDisconnect:
+        except (WebSocketDisconnect, WebSocketDisconnected):
             return
         except Exception as exc:
             logger.warning(
                 "turn_failed", call_sid=self.call_sid, error_type=type(exc).__name__, exc_info=True
             )
+            await self.trigger_warm_handoff("runtime_error", urgency="HIGH")
             try:
                 await self._durable.append_audit_event(
                     self.call_sid,
                     "RUNTIME_ERROR",
                     "ERROR",
-                    f"Turn execution failed ({type(exc).__name__}); initiating warm handoff.",
+                    f"Turn execution failed ({type(exc).__name__}); caller sent to a specialist.",
                 )
             except Exception as audit_exc:
                 logger.error(
@@ -742,7 +763,35 @@ class TurnOrchestrator:
                     call_sid=self.call_sid,
                     error_type=type(audit_exc).__name__,
                 )
-            await self.trigger_warm_handoff("runtime_error", urgency="HIGH")
+
+    async def _finish_turn(self, turn: _Turn, safe_prompt: str, latency: dict[str, Any]) -> None:
+        self._history.append({"role": "assistant", "content": turn.reply})
+        self._persisted_assistant_turns.add(turn.turn_id)
+        await self._save_frames()
+        await self._durable.append_turn(
+            self.call_sid,
+            turn.turn_id,
+            "assistant",
+            turn.reply,
+            latency=latency,
+            tool_events=turn.tool_events,
+        )
+        await self._persist_call_state()
+        await self._ops.publish(
+            "turn_completed",
+            {
+                "call_sid": self.call_sid,
+                "turn_id": turn.turn_id,
+                "user_text": safe_prompt,
+                "assistant_text": turn.reply,
+                "latency": latency,
+                "tool_events": turn.tool_events,
+            },
+        )
+        if turn.handoff_reason:
+            await self.trigger_warm_handoff(turn.handoff_reason, urgency="HIGH")
+        else:
+            await self._emit_token(turn.turn_id, "", last=True)
 
     async def _record_prompt(self, turn_id: int, event: PromptEvent) -> str:
         redaction = PIIRedactor.redact(event.voice_prompt)
@@ -800,7 +849,6 @@ class TurnOrchestrator:
         )
 
     async def _speak(self, turn: _Turn, text: str) -> bool:
-        """Send part of the reply. False when this turn is no longer the one being spoken."""
         if turn.first_token_ms is None:
             turn.first_token_ms = turn.elapsed_ms()
         turn.spoken.append(text)
@@ -811,7 +859,6 @@ class TurnOrchestrator:
         return not result.text or await self._speak(turn, result.text)
 
     async def _stream_reply(self, turn: _Turn, safe_prompt: str) -> bool:
-        """Speak the model's reply and run its tool calls. False when the caller moved on."""
         with span_context(
             "chat",
             {
@@ -855,11 +902,12 @@ class TurnOrchestrator:
 
     async def _execute_tool(self, turn: _Turn, spec: ToolSpec, args: dict[str, Any]) -> ToolOutcome:
         run = self._run_and_record_tool(turn, spec, args)
-        return await (self._finish_write(run) if spec.mutates else run)
+        return await (self._shield_from_barge_in(run) if spec.mutates else run)
 
     async def _settle_writes(self) -> None:
-        if self._writes:
-            await asyncio.wait(set(self._writes), timeout=self._settings.tool_timeout_ms / 1000 + 1)
+        pending = self._writes - {asyncio.current_task()}
+        if pending:
+            await asyncio.wait(pending, timeout=self._settings.tool_timeout_ms / 1000 + 1)
 
     async def _run_and_record_tool(
         self, turn: _Turn, spec: ToolSpec, args: dict[str, Any]
@@ -977,8 +1025,8 @@ class TurnOrchestrator:
 
         next_stt = payload.get("transcriptionProvider")
         next_tts = payload.get("ttsProvider")
-        stt_changed = isinstance(next_stt, str) and next_stt != self._active_stt_provider
-        tts_changed = isinstance(next_tts, str) and next_tts != self._active_tts_provider
+        stt_changed = _names_another_provider(next_stt, self._active_stt_provider)
+        tts_changed = _names_another_provider(next_tts, self._active_tts_provider)
         if stt_changed or tts_changed:
             if stt_changed and isinstance(next_stt, str):
                 self._active_stt_provider = next_stt
@@ -1051,7 +1099,6 @@ class TurnOrchestrator:
         await self.trigger_warm_handoff("runtime_error", urgency="HIGH")
 
     async def trigger_warm_handoff(self, reason_code: str, urgency: str = "HIGH") -> bool:
-        """End the relay session with a briefing. True once the caller is on the way."""
         if self._handoff_in_progress and self._handoff_done is not None:
             await self._handoff_done.wait()
             return self._handoff_sent
@@ -1060,6 +1107,8 @@ class TurnOrchestrator:
         self._handoff_in_progress = True
         self._handoff_done = asyncio.Event()
         try:
+            if await self._is_superseded():
+                return False
             await self.cancel_active_turn()
             await self._settle_writes()
             self.guardrails.request_handoff(reason_code, "")
@@ -1080,7 +1129,10 @@ class TurnOrchestrator:
             packet = self._pending_handoff_packet
             if not self._handoff_queued:
                 try:
-                    await self._handoff.queue(packet)
+                    await asyncio.wait_for(
+                        self._shield_from_barge_in(self._handoff.queue(packet)),
+                        timeout=HANDOFF_QUEUE_BUDGET_SECONDS,
+                    )
                     self._handoff_queued = True
                 except Exception as exc:
                     # Twilio posts handoffData back to /webhooks/handoff, which queues it again.
@@ -1126,11 +1178,13 @@ class TurnOrchestrator:
         await self._settle_writes()
         if not self.call_sid:
             return
-        if not terminal and self._status == "LIVE":
-            await self._save_session(RECONNECT_WINDOW_SECONDS)
-        else:
-            if not self._handoff_sent:
-                self.guardrails.close()
-                self._status = "CLOSED"
-            await self._persist_call_state(ended=True)
-        await self._save_frames()
+        try:
+            if not terminal and self._status == "LIVE":
+                await self._save_session(RECONNECT_WINDOW_SECONDS)
+            elif not await self._is_superseded():
+                if not self._handoff_sent:
+                    self.guardrails.close()
+                    self._status = "CLOSED"
+                await self._persist_call_state(ended=True)
+        finally:
+            await self._save_frames()

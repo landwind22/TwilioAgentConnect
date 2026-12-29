@@ -65,7 +65,7 @@ class CallerTrustService:
                         source="twilio_lookup_v2",
                     )
             except (httpx.HTTPError, ValueError, TypeError) as exc:
-                logger.warning("twilio_lookup_failed", error=str(exc))
+                logger.warning("twilio_lookup_failed", error_type=type(exc).__name__)
                 return CallerRiskAssessment(
                     phone=phone,
                     line_type="unknown",
@@ -119,7 +119,7 @@ class CallerTrustService:
                     approved = resp.json().get("status") == "approved"
                     return approved, "twilio_verify_otp"
             except httpx.HTTPError as exc:
-                logger.warning("twilio_verify_unavailable", error=str(exc))
+                logger.warning("twilio_verify_unavailable", error_type=type(exc).__name__)
                 return False, "twilio_verify_unavailable"
 
         if customer is None:
