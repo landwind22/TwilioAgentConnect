@@ -435,7 +435,9 @@ def _audit_values(event: AuditEvent) -> tuple[str, ...]:
 class DurableStore(Protocol):
     async def init_schema(self, *, seed_demo: bool = True) -> None: ...
 
-    async def upsert_call(self, call: dict[str, Any]) -> None: ...
+    async def upsert_call(self, call: dict[str, Any], end_audit: AuditEvent | None = None) -> None:
+        """Saves `end_audit` with the call unless the call had already ended."""
+        ...
 
     async def append_turn(
         self,
@@ -639,9 +641,13 @@ class SQLiteDurableStore:
                     ),
                 )
 
-    async def upsert_call(self, call: dict[str, Any]) -> None:
+    async def upsert_call(self, call: dict[str, Any], end_audit: AuditEvent | None = None) -> None:
         async with self._transaction() as conn:
             now = _utcnow_iso()
+            cursor = await conn.execute(
+                "SELECT status FROM calls WHERE call_sid = ?", (call["call_sid"],)
+            )
+            held = await cursor.fetchone()
             await conn.execute(
                 """
                 INSERT INTO calls (
@@ -677,6 +683,8 @@ class SQLiteDurableStore:
                     call.get("ended_at"),
                 ),
             )
+            if end_audit is not None and (held is None or held["status"] == "LIVE"):
+                await conn.execute(_SQLITE_INSERT_AUDIT, _audit_values(end_audit))
 
     async def append_turn(
         self,
@@ -1265,10 +1273,13 @@ class PostgresDurableStore:
                     mem["created_at"],
                 )
 
-    async def upsert_call(self, call: dict[str, Any]) -> None:
+    async def upsert_call(self, call: dict[str, Any], end_audit: AuditEvent | None = None) -> None:
         pool = await self._get_pool()
         now = _utcnow_iso()
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
+            held_status = await conn.fetchval(
+                "SELECT status FROM calls WHERE call_sid = $1 FOR UPDATE", call["call_sid"]
+            )
             await conn.execute(
                 """
                 INSERT INTO calls (
@@ -1300,6 +1311,8 @@ class PostgresDurableStore:
                 now,
                 call.get("ended_at"),
             )
+            if end_audit is not None and held_status in (None, "LIVE"):
+                await conn.execute(_POSTGRES_INSERT_AUDIT, *_audit_values(end_audit))
 
     async def append_turn(
         self,

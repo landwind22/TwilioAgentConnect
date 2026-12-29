@@ -1794,6 +1794,7 @@ describe("Operator console never shows wrong or stale state", () => {
     fireEvent.click(screen.getByRole("button", { name: /^end$/i }));
     expect(close).toHaveBeenCalledWith(1000, "caller hung up");
     expect(screen.getByRole("log")).not.toHaveTextContent(/streaming/i);
+    expect(screen.getByRole("log")).toHaveTextContent("Interrupted");
   });
 
   it("drops reply tokens that were in flight when the caller interrupted", async () => {
@@ -2309,6 +2310,55 @@ describe("Operator console never shows wrong or stale state", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("does not show the last operator's call while the next operator's copy loads", async () => {
+    let answer: () => Response | Promise<Response> = () => json(MOCK_CALL);
+    stubConsole((url) => {
+      if (url === "/api/ops-auth") return json({ authenticated: true, auth_required: true });
+      return url === "/api/ops/calls/CA_UI_1" ? answer() : undefined;
+    });
+    const { receive } = stubRelaySocket();
+    await openConsole();
+    expect(await screen.findByText("Card frozen.")).toBeInTheDocument();
+    answer = () => json({ detail: "expired" }, 401);
+    receive({ type: "turn_completed", timestamp: "", payload: { call_sid: "CA_UI_1" } });
+    fireEvent.change(await screen.findByLabelText("Operator token"), {
+      target: { value: "next-operator-key" },
+    });
+    answer = stalled;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    });
+    expect(screen.queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Card frozen.")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /force handoff/i })).not.toBeInTheDocument();
+  });
+
+  it("keeps a reported dial failure when the answer to the redial arrives after it", async () => {
+    const redial = deferred<Response>();
+    const failed = { ...CLAIMED_HANDOFF, updated_at: "2026-12-24T22:05:00Z" };
+    const reads = [json({ handoffs: [CLAIMED_HANDOFF] }), json({ handoffs: [failed] })];
+    stubConsole((url) => {
+      if (url.endsWith("/dial")) return redial.promise;
+      return url === "/api/ops/handoffs" ? (reads.shift() ?? stalled()) : undefined;
+    });
+    const { receive } = stubRelaySocket();
+    await openConsole(/handoff queue/i);
+    const redialButton = () => screen.getByRole("button", { name: /specialist/i });
+    fireEvent.click(redialButton());
+    receive({ type: "handoff_updated", timestamp: "", payload: {} });
+    await vi.waitFor(() => expect(reads).toHaveLength(0));
+    await act(async () => {
+      redial.resolve(
+        json({
+          ...CLAIMED_HANDOFF,
+          dial_status: "specialist_dialing",
+          updated_at: "2026-12-24T22:04:59Z",
+        }),
+      );
+    });
+    expect(redialButton()).toBeEnabled();
   });
 
   it("keeps a claim on screen when a queue read that started before it answers late", async () => {

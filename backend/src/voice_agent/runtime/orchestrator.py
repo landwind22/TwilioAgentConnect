@@ -33,7 +33,7 @@ from voice_agent.protocol import (
 from voice_agent.security.redaction import PIIRedactor, RedactionResult, StreamingPIIRedactor
 from voice_agent.services.twilio_trust import CallerTrustService
 from voice_agent.speech import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES
-from voice_agent.stores.durable import DurableStore, WireFrame
+from voice_agent.stores.durable import AuditEvent, DurableStore, WireFrame
 from voice_agent.stores.hot_state import HotStateStore
 from voice_agent.telemetry.tracing import span_context
 from voice_agent.tools.runner import (
@@ -323,6 +323,8 @@ class TurnOrchestrator:
 
     async def _save_transfer_intent(self) -> None:
         """A reconnect that arrives before this connection closes reads the intent from here."""
+        if self._is_terminal_or_handoff():
+            return
         try:
             await asyncio.wait_for(
                 self._save_session(self._settings.session_ttl_seconds),
@@ -387,7 +389,12 @@ class TurnOrchestrator:
                 "last_ttft_ms": last_ttft,
                 "ended_at": ended_at,
             }
-            await self._durable.upsert_call(record)
+            end_audit = (
+                AuditEvent(self.call_sid, "CALL_ENDED", "INFO", "Call ended.")
+                if self._status == "CLOSED"
+                else None
+            )
+            await self._durable.upsert_call(record, end_audit)
             if ended:
                 await self._hot_state.delete_session(self.call_sid)
         public_record = {k: v for k, v in record.items() if k != "caller_phone"}
@@ -650,9 +657,12 @@ class TurnOrchestrator:
         await self._record_frame("inbound", "dtmf", {"type": "dtmf", "digit": masked_digit})
         if await self._keep_promise() or self.guardrails.state.identity_verified:
             return
+        reply_cut_off = self._active_task is not None and not self._active_task.done()
         await self.cancel_active_turn()
         if await self._keep_promise():
             return
+        if reply_cut_off:
+            await self._emit_token(self.active_turn_id, "", last=True)
         if event.digit == "*":
             self._dtmf_buffer.clear()
             await self._persist_call_state()

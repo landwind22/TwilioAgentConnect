@@ -13,14 +13,19 @@ from voice_agent.handoff.manager import conference_room
 
 logger = structlog.get_logger(__name__)
 
-# Twilio may have placed the call although its answer never arrived.
-_OUTCOME_UNKNOWN = (
+_NO_ANSWER_ARRIVED = (
     httpx.ReadTimeout,
     httpx.WriteTimeout,
     httpx.ReadError,
     httpx.WriteError,
     httpx.RemoteProtocolError,
 )
+
+
+def _may_have_placed_the_call(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.is_server_error
+    return isinstance(exc, _NO_ANSWER_ARRIVED)
 
 
 class SpecialistDialer:
@@ -61,5 +66,5 @@ class SpecialistDialer:
             logger.warning(
                 "specialist_dial_failed", handoff_id=handoff_id, error_type=type(exc).__name__
             )
-            return DIAL_RESERVED if isinstance(exc, _OUTCOME_UNKNOWN) else DIAL_FAILED
+            return DIAL_RESERVED if _may_have_placed_the_call(exc) else DIAL_FAILED
         return DIALING

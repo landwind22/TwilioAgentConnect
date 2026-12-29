@@ -317,7 +317,7 @@ export function useRelaySimulator(
     socketRef.current?.close(1000, "caller hung up");
     socketRef.current = null;
     setConnected(false);
-    stopReply({ streaming: false });
+    stopReply(INTERRUPTED);
   }, [stopReply]);
 
   useEffect(() => () => disconnect(), [disconnect]);
@@ -467,7 +467,7 @@ export function useRelaySimulator(
       ws.onclose = () => {
         if (socketRef.current !== ws) return;
         setConnected(false);
-        stopReply({ streaming: false });
+        stopReply(INTERRUPTED);
       };
     },
     [disconnect, onCallStarted, pushFrame, stopReply, updateCanInterrupt],

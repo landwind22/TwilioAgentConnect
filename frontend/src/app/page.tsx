@@ -209,6 +209,7 @@ export default function CommandCenterPage() {
       setCatalogError(null);
       setActionError(null);
       setLoadingCalls(false);
+      setSelectedDetail(null);
       setLoadingDetail(false);
       setDetailError(null);
       setPendingHandoffSid(null);
@@ -475,7 +476,11 @@ export default function CommandCenterPage() {
         if (!isSameSession()) return;
         outdatedRefreshRef.current = refreshSeqRef.current;
         setHandoffs((prev) =>
-          prev.map((item) => (item.handoff_id === id ? { ...item, ...updated } : item)),
+          prev.map((item) =>
+            item.handoff_id === id && Date.parse(item.updated_at) <= Date.parse(updated.updated_at)
+              ? { ...item, ...updated }
+              : item,
+          ),
         );
         setAnnouncement(outcome);
         if (updated.status === "CLAIMED" && updated.dial_status === "specialist_dial_failed") {

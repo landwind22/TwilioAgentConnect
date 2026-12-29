@@ -31,6 +31,7 @@ from voice_agent.llm.provider import (
 )
 from voice_agent.main import create_app
 from voice_agent.runtime import drain, orchestrator
+from voice_agent.runtime.orchestrator import TurnOrchestrator
 from voice_agent.services.twilio_trust import CallerTrustService
 from voice_agent.speech import DID_NOT_CATCH
 from voice_agent.stores.durable import AuditEvent, SQLiteDurableStore
@@ -162,13 +163,20 @@ def test_public_domain_works_with_or_without_a_scheme(domain: str) -> None:
     assert settings.handoff_webhook_url == "https://voice.example.com/webhooks/handoff"
 
 
-def test_hanging_up_ends_the_call_at_once() -> None:
+@pytest.mark.parametrize("webhook_first", [True, False])
+def test_hanging_up_ends_the_call_at_once_with_one_audit_entry(webhook_first: bool) -> None:
+    completed = {"CallSid": "CA_HANGUP", "SessionStatus": "completed"}
     with TestClient(_app()) as client:
         with client.websocket_connect(RELAY) as ws:
             _start(ws, "CA_HANGUP")
+            if webhook_first:
+                client.post("/webhooks/handoff", data=completed)
             ws.close(code=1000)
             _wait_until(lambda: client.get("/api/calls/CA_HANGUP").json()["status"] == "CLOSED")
-        assert client.get("/api/calls/CA_HANGUP").json()["ended_at"]
+        client.post("/webhooks/handoff", data=completed)
+        call = client.get("/api/calls/CA_HANGUP").json()
+    assert call["ended_at"]
+    assert [e["event_type"] for e in call["audit_events"]].count("CALL_ENDED") == 1
 
 
 @pytest.mark.parametrize("close_code", [1001, 1005, 1006, 1011])
@@ -730,6 +738,62 @@ def test_reconnect_after_a_successful_freeze_resumes_the_call() -> None:
         assert client.get("/api/handoffs").json()["handoffs"] == []
 
 
+def test_freeze_that_ends_after_the_call_is_over_does_not_bring_its_session_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _app()
+    with TestClient(app) as client:
+        assert client.portal is not None
+        freeze_started, call_over, saved = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        append_audit_event = app.state.durable.append_audit_event
+
+        async def _freeze(_: str) -> None:
+            freeze_started.set()
+            await call_over.wait()
+            raise OSError("card service unavailable")
+
+        async def _append_audit_event(*args: Any, **kwargs: Any) -> None:
+            await append_audit_event(*args, **kwargs)
+            if call_over.is_set():
+                saved.set()
+
+        async def _do_not_wait(_: TurnOrchestrator) -> None:
+            return None
+
+        with client.websocket_connect(RELAY) as ws:
+            _start(ws, "CA_OVER")
+            _verify(ws)
+            app.state.durable.freeze_card = _freeze
+            app.state.durable.append_audit_event = _append_audit_event
+            monkeypatch.setattr(TurnOrchestrator, "_settle_writes", _do_not_wait)
+            ws.send_json({"type": "prompt", "voicePrompt": "freeze my card", "last": True})
+            _wait_until(freeze_started.is_set)
+            ws.close(code=1000)
+            _wait_until(lambda: client.get("/api/calls/CA_OVER").json()["status"] == "CLOSED")
+        client.portal.call(call_over.set)
+        _wait_until(saved.is_set)
+        assert client.portal.call(app.state.hot_state.get_session, "CA_OVER") is None
+
+
+def test_key_press_that_cuts_off_a_reply_also_ends_it_for_the_listener() -> None:
+    app = _app()
+    with TestClient(app) as client, client.websocket_connect(RELAY) as ws:
+        _start(ws, "CA_CUT_OFF")
+
+        async def _stream(**_: Any) -> AsyncIterator[LLMChunk]:
+            yield LLMChunk(type="token", text="First, enter ")
+            await asyncio.sleep(30)
+
+        app.state.llm.stream_turn = _stream
+        ws.send_json({"type": "prompt", "voicePrompt": "hello", "last": True})
+        assert ws.receive_json()["token"] == "First, enter "
+        _press(ws, "4821")
+        rest_of_reply = _spoken(receive_turn_frames(ws)[0])
+        answer = _spoken(receive_turn_frames(ws)[0]) if not rest_of_reply else ""
+    assert rest_of_reply == ""
+    assert "Maya" in answer
+
+
 def test_promised_transfer_survives_a_dropped_connection() -> None:
     app = _app()
     with TestClient(app) as client:
@@ -779,10 +843,10 @@ def test_nothing_is_spoken_after_a_late_transfer() -> None:
             finally:
                 await explaining.wait()
 
-        async def _slow_end(call: dict[str, Any]) -> None:
+        async def _slow_end(call: dict[str, Any], *args: Any) -> None:
             if call["ended_at"]:
                 await asyncio.sleep(0.3)
-            await upsert_call(call)
+            await upsert_call(call, *args)
 
         async def _stream(**kwargs: Any) -> AsyncIterator[LLMChunk]:
             nonlocal words_streamed
@@ -1276,6 +1340,8 @@ def test_reply_saved_after_the_interruption_still_shows_what_the_caller_heard() 
         ("disputa de 1.250,00 dólares", "open_fraud_dispute", 1250.0),
         ("Je veux contester 4 200,00 dollars", "open_fraud_dispute", 4200.0),
         ("dispute the $4,200 charge", "open_fraud_dispute", 4200.0),
+        ("dispute $0,000,000,000,100,000.00", "open_fraud_dispute", 100000.0),
+        ("dispute 0 000 000 000 100 000 dollars", "open_fraud_dispute", 100000.0),
     ],
 )
 async def test_demo_model_understands_the_opposite_request_and_local_amounts(
@@ -1426,15 +1492,18 @@ async def test_database_from_an_earlier_release_is_upgraded_in_place(tmp_path: P
         (httpx.ReadTimeout("no answer from Twilio"), "initiated", "specialist_dialing"),
         (httpx.ReadTimeout("no answer from Twilio"), "busy", "specialist_dial_failed"),
         (httpx.ConnectError("Twilio not reached"), None, "specialist_dial_failed"),
+        (503, None, "specialist_dialing"),
     ],
 )
 def test_specialist_is_not_rung_twice_when_twilios_answer_is_lost(
-    monkeypatch: pytest.MonkeyPatch, error: Exception, call_status: str | None, expected: str
+    monkeypatch: pytest.MonkeyPatch, error: Exception | int, call_status: str | None, expected: str
 ) -> None:
     placed: list[dict[str, Any]] = []
 
     async def _twilio(self: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
         placed.append(kwargs["data"])
+        if isinstance(error, int):
+            return httpx.Response(error, request=httpx.Request("POST", url))
         raise error
 
     monkeypatch.setattr(httpx.AsyncClient, "post", _twilio)
